@@ -1,0 +1,393 @@
+import SwiftUI
+import WebKit
+
+// Muse Browser iOS 1.17.8 — SwiftUI + WKWebView (WebKit, regra da Apple:
+// nenhum outro motor é permitido no iPhone; sem extensões do Chrome).
+
+@main
+struct MuseBrowserApp: App {
+    var body: some Scene {
+        WindowGroup { BrowserView() }
+    }
+}
+
+struct Tab: Identifiable {
+    let id = UUID()
+    var url: URL?
+    var title: String = "Nova guia"
+}
+
+struct SavedPage: Identifiable, Codable {
+    var id = UUID()
+    var title: String
+    var url: String
+}
+
+struct DownloadRecord: Identifiable, Codable {
+    var id = UUID()
+    var name: String
+    var url: String
+    var done: Bool = false
+    var failed: Bool = false
+}
+
+final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKDownloadDelegate {
+    @Published var tabs: [Tab] = [Tab(url: nil)]
+    @Published var active = 0
+    @Published var address = ""
+    @Published var incognito = false
+    @Published var adblock = UserDefaults.standard.object(forKey: "adblock") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(adblock, forKey: "adblock")
+            for web in webViews.values { Adblock.setEnabled(adblock, on: web) }
+        }
+    }
+    @Published var favorites: [SavedPage] = BrowserModel.load("favorites")
+    @Published var history: [SavedPage] = BrowserModel.load("history")
+    @Published var downloads: [DownloadRecord] = BrowserModel.load("downloads")
+    var webViews: [UUID: WKWebView] = [:]
+    private var downloadIDs: [ObjectIdentifier: UUID] = [:]
+
+    private static func load<T: Decodable>(_ key: String) -> [T] {
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let value = try? JSONDecoder().decode([T].self, from: data) else { return [] }
+        return value
+    }
+    private func save<T: Encodable>(_ value: [T], _ key: String) {
+        if let data = try? JSONEncoder().encode(value) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+    }
+
+    func webView(for tab: Tab) -> WKWebView {
+        if let existing = webViews[tab.id] { return existing }
+        let config = WKWebViewConfiguration()
+        config.allowsInlineMediaPlayback = true
+        if incognito { config.websiteDataStore = .nonPersistent() }
+        let web = WKWebView(frame: .zero, configuration: config)
+        web.allowsBackForwardNavigationGestures = true
+        web.navigationDelegate = self
+        if adblock { Adblock.apply(to: web) }
+        if let url = tab.url {
+            web.load(URLRequest(url: url))
+        } else {
+            web.loadHTMLString(HomePage.html, baseURL: URL(string: "https://inicio.muse/"))
+        }
+        webViews[tab.id] = web
+        return web
+    }
+
+    func navigate(_ input: String) {
+        let text = input.trimmingCharacters(in: .whitespaces)
+        guard !text.isEmpty else { return }
+        let lower = text.lowercased()
+        let url: URL?
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            url = URL(string: text)
+        } else if !text.contains(" ") && text.contains(".") {
+            let local = lower.hasPrefix("localhost")
+            url = URL(string: (local ? "http://" : "https://") + text)
+        } else {
+            let query = text.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? text
+            url = URL(string: "https://www.google.com/search?q=\(query)")
+        }
+        if let url {
+            tabs[active].url = url
+            webView(for: tabs[active]).load(URLRequest(url: url))
+        }
+    }
+
+    func newTab(url: URL? = nil) {
+        tabs.append(Tab(url: url))
+        active = tabs.count - 1
+        address = url?.absoluteString ?? ""
+    }
+
+    func closeTab() {
+        webViews[tabs[active].id] = nil
+        tabs.remove(at: active)
+        if tabs.isEmpty { tabs = [Tab(url: nil)] }
+        active = min(active, tabs.count - 1)
+    }
+
+    func addFavorite() {
+        guard let url = tabs[active].url else { return }
+        let page = SavedPage(title: tabs[active].title, url: url.absoluteString)
+        if !favorites.contains(where: { $0.url == page.url }) {
+            favorites.append(page)
+            save(favorites, "favorites")
+        }
+    }
+
+    // MARK: WKNavigationDelegate
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard let url = webView.url, url.scheme == "http" || url.scheme == "https" else { return }
+        if let index = tabs.firstIndex(where: { webViews[$0.id] === webView }) {
+            tabs[index].url = url
+            tabs[index].title = webView.title ?? url.host ?? "Página"
+            if index == active { address = url.absoluteString }
+        }
+        if !incognito {
+            history.removeAll { $0.url == url.absoluteString }
+            history.insert(SavedPage(title: webView.title ?? url.absoluteString,
+                                     url: url.absoluteString), at: 0)
+            history = Array(history.prefix(200))
+            save(history, "history")
+        }
+    }
+
+    func webView(_ webView: WKWebView,
+                 decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        if navigationAction.shouldPerformDownload {
+            decisionHandler(.download)
+        } else {
+            decisionHandler(.allow)
+        }
+    }
+
+    func webView(_ webView: WKWebView,
+                 decidePolicyFor navigationResponse: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        decisionHandler(navigationResponse.canShowMIMEType ? .allow : .download)
+    }
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction,
+                 didBecome download: WKDownload) { start(download) }
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse,
+                 didBecome download: WKDownload) { start(download) }
+
+    private func start(_ download: WKDownload) {
+        download.delegate = self
+        let record = DownloadRecord(
+            name: download.originalRequest?.url?.lastPathComponent ?? "download",
+            url: download.originalRequest?.url?.absoluteString ?? "")
+        downloadIDs[ObjectIdentifier(download)] = record.id
+        downloads.insert(record, at: 0)
+        save(downloads, "downloads")
+    }
+
+    // MARK: WKDownloadDelegate
+    func download(_ download: WKDownload,
+                  decideDestinationUsing response: URLResponse,
+                  suggestedFilename: String,
+                  completionHandler: @escaping (URL?) -> Void) {
+        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Downloads", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var dest = dir.appendingPathComponent(suggestedFilename)
+        var n = 1
+        while FileManager.default.fileExists(atPath: dest.path) {
+            let ext = dest.pathExtension
+            let base = dest.deletingPathExtension().lastPathComponent
+            dest = dir.appendingPathComponent(ext.isEmpty ? "\(base) (\(n))" : "\(base) (\(n)).\(ext)")
+            n += 1
+        }
+        if let id = downloadIDs[ObjectIdentifier(download)],
+           let index = downloads.firstIndex(where: { $0.id == id }) {
+            downloads[index].name = dest.lastPathComponent
+            save(downloads, "downloads")
+        }
+        completionHandler(dest)
+    }
+
+    func downloadDidFinish(_ download: WKDownload) { finish(download, failed: false) }
+    func download(_ download: WKDownload, didFailWithError error: Error,
+                  resumeData: Data?) { finish(download, failed: true) }
+
+    private func finish(_ download: WKDownload, failed: Bool) {
+        guard let id = downloadIDs.removeValue(forKey: ObjectIdentifier(download)),
+              let index = downloads.firstIndex(where: { $0.id == id }) else { return }
+        downloads[index].done = !failed
+        downloads[index].failed = failed
+        save(downloads, "downloads")
+    }
+}
+
+enum Adblock {
+    // Listas divididas: cada uma abaixo do limite de regras do WebKit.
+    private static let files = ["adblock-hosts-1", "adblock-hosts-2",
+                                "adblock-hosts-3", "adblock-hosts-4",
+                                "adblock-paths", "adblock-cosmetic"]
+    private static var compiled: [WKContentRuleList] = []
+    private static var compiling = false
+    private static var waiting: [WKWebView] = []
+
+    static func apply(to web: WKWebView) {
+        if !compiled.isEmpty {
+            for list in compiled { web.configuration.userContentController.add(list) }
+            return
+        }
+        waiting.append(web)
+        guard !compiling else { return }
+        compiling = true
+        compileNext(0)
+    }
+
+    static func setEnabled(_ enabled: Bool, on web: WKWebView) {
+        if enabled {
+            apply(to: web)
+            web.reload()
+        } else {
+            web.configuration.userContentController.removeAllContentRuleLists()
+            web.reload()
+        }
+    }
+
+    private static func compileNext(_ index: Int) {
+        guard index < files.count else {
+            compiling = false
+            let webs = waiting; waiting = []
+            for web in webs {
+                for list in compiled { web.configuration.userContentController.add(list) }
+            }
+            return
+        }
+        let name = files[index]
+        guard let path = Bundle.main.path(forResource: name, ofType: "json"),
+              let json = try? String(contentsOfFile: path, encoding: .utf8) else {
+            compileNext(index + 1); return
+        }
+        WKContentRuleListStore.default().compileContentRuleList(
+            forIdentifier: "muse-\(name)-1.17.8", encodedContentRuleList: json
+        ) { list, _ in
+            if let list { compiled.append(list) }
+            compileNext(index + 1)
+        }
+    }
+}
+
+enum HomePage {
+    static let html = """
+    <!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>
+    <style>body{margin:0;font-family:-apple-system;background:linear-gradient(160deg,#1b1035,#0d2b3a);
+    color:#fff;min-height:100vh;display:flex;flex-direction:column;align-items:center;padding:48px 20px;box-sizing:border-box}
+    h1{font-size:34px;margin:0 0 4px}p{opacity:.75;margin:0 0 28px}
+    .grid{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;width:100%;max-width:480px}
+    a{background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.25);border-radius:16px;
+    padding:16px 4px;text-align:center;color:#fff;text-decoration:none;font-size:13px}
+    a b{display:block;font-size:22px;margin-bottom:6px}</style></head><body>
+    <h1>Muse Browser</h1><p>1.17.8 · rápido e sem anúncios</p><div class='grid'>
+    <a href='https://www.google.com'><b>G</b>Google</a>
+    <a href='https://www.youtube.com'><b>▶</b>YouTube</a>
+    <a href='https://tudodbom.varejofacil.com'><b>V</b>Varejo Fácil</a>
+    <a href='https://web.whatsapp.com'><b>W</b>WhatsApp</a>
+    <a href='https://www.instagram.com'><b>I</b>Instagram</a>
+    <a href='https://github.com'><b>GH</b>GitHub</a>
+    <a href='https://www.amazon.com.br'><b>a</b>Amazon</a>
+    <a href='https://shopee.com.br'><b>S</b>Shopee</a>
+    </div></body></html>
+    """
+}
+
+struct WebViewRepresentable: UIViewRepresentable {
+    let webView: WKWebView
+    func makeUIView(context: Context) -> WKWebView { webView }
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+}
+
+struct BrowserView: View {
+    @StateObject private var model = BrowserModel()
+    @State private var sheet: SheetKind?
+    enum SheetKind: Identifiable {
+        case tabs, favorites, history, downloads
+        var id: Int { hashValue }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Button("‹") { model.webView(for: model.tabs[model.active]).goBack() }
+                Button("⟳") { model.webView(for: model.tabs[model.active]).reload() }
+                TextField("Pesquisar ou digitar endereço", text: $model.address)
+                    .textFieldStyle(.roundedBorder)
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
+                    .keyboardType(.webSearch)
+                    .onSubmit { model.navigate(model.address) }
+                Button("\(model.tabs.count)") { sheet = .tabs }
+                Menu("⋮") {
+                    Button("Nova guia") { model.newTab() }
+                    Button("Adicionar aos favoritos") { model.addFavorite() }
+                    Button("Favoritos") { sheet = .favorites }
+                    Button("Histórico") { sheet = .history }
+                    Button("Downloads") { sheet = .downloads }
+                    Button(model.incognito ? "Sair do modo anônimo" : "Modo anônimo") {
+                        model.incognito.toggle()
+                        model.newTab()
+                    }
+                    Button(model.adblock ? "Bloqueador: ligado" : "Bloqueador: desligado") {
+                        model.adblock.toggle()
+                    }
+                    Button("Limpar dados de navegação") {
+                        WKWebsiteDataStore.default().removeData(
+                            ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
+                            modifiedSince: .distantPast) {}
+                    }
+                    if let url = model.tabs[model.active].url {
+                        ShareLink("Compartilhar página", item: url)
+                    }
+                    Text("Muse Browser 1.17.8")
+                }
+            }
+            .padding(10)
+            .background(Color(red: 0.09, green: 0.07, blue: 0.17))
+            .foregroundColor(.white)
+
+            WebViewRepresentable(webView: model.webView(for: model.tabs[model.active]))
+                .id(model.tabs[model.active].id)
+        }
+        .sheet(item: $sheet) { kind in
+            NavigationView {
+                Group {
+                    switch kind {
+                    case .tabs:
+                        List {
+                            ForEach(Array(model.tabs.enumerated()), id: \.element.id) { index, tab in
+                                Button(index == model.active ? "● \(tab.title)" : "○ \(tab.title)") {
+                                    model.active = index
+                                    sheet = nil
+                                }
+                            }
+                            Button("＋ Nova guia") { model.newTab(); sheet = nil }
+                            Button("Fechar guia atual", role: .destructive) {
+                                model.closeTab(); sheet = nil
+                            }
+                        }
+                    case .favorites:
+                        pageList(model.favorites)
+                    case .history:
+                        pageList(model.history)
+                    case .downloads:
+                        List(model.downloads) { item in
+                            VStack(alignment: .leading) {
+                                Text(item.name)
+                                Text(item.failed ? "Falhou" : item.done ? "Concluído" : "Baixando…")
+                                    .font(.caption).foregroundColor(.secondary)
+                            }
+                        }
+                    }
+                }
+                .navigationTitle(title(for: kind))
+            }
+        }
+    }
+
+    private func title(for kind: SheetKind) -> String {
+        switch kind {
+        case .tabs: return "Guias"
+        case .favorites: return "Favoritos"
+        case .history: return "Histórico"
+        case .downloads: return "Downloads"
+        }
+    }
+
+    private func pageList(_ pages: [SavedPage]) -> some View {
+        List(pages) { page in
+            Button(page.title) {
+                if let url = URL(string: page.url) { model.newTab(url: url) }
+                sheet = nil
+            }
+        }
+    }
+}
