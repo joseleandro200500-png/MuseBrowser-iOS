@@ -414,57 +414,100 @@ struct BrowserView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Button("‹") { model.webView(for: model.tabs[model.active]).goBack() }
-                Button("⟳") { model.webView(for: model.tabs[model.active]).reload() }
-                if model.address.hasPrefix("https://") {
-                    Image(systemName: "lock.fill").font(.caption)
-                } else if model.address.hasPrefix("http://") {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.caption).foregroundColor(.yellow)
-                }
-                TextField("Pesquisar ou digitar endereço", text: $model.address)
-                    .textFieldStyle(.plain)
-                    .padding(.horizontal, 14).padding(.vertical, 8)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(Capsule().stroke(Color.white.opacity(0.35), lineWidth: 0.5))
-                    .autocapitalization(.none)
-                    .disableAutocorrection(true)
-                    .keyboardType(.webSearch)
-                    .onSubmit { model.navigate(model.address) }
-                Button("\(model.tabs.count)") { sheet = .tabs }
-                Menu("⋮") {
-                    Button("Nova guia") { model.newTab() }
-                    Button("Adicionar aos favoritos") { model.addFavorite() }
-                    Button("Favoritos") { sheet = .favorites }
-                    Button("Histórico") { sheet = .history }
-                    Button("Downloads") { sheet = .downloads }
-                    Button(model.incognito ? "Sair do modo anônimo" : "Modo anônimo") {
-                        model.incognito.toggle()
-                        model.newTab()
-                    }
-                    Button(model.adblock ? "Bloqueador: ligado" : "Bloqueador: desligado") {
-                        model.adblock.toggle()
-                    }
-                    Button("Limpar dados de navegação", role: .destructive) {
-                        model.clearBrowsingData()
-                    }
-                    if let url = model.tabs[model.active].url {
-                        ShareLink("Compartilhar página", item: url)
-                    }
-                    Text("Muse Browser 1.20.11")
-                }
-            }
-            .padding(10)
-            .background(.ultraThinMaterial)
-            .background(LinearGradient(colors: [Color(red: 0.16, green: 0.10, blue: 0.35),
-                                                Color(red: 0.05, green: 0.16, blue: 0.25)],
-                                       startPoint: .leading, endPoint: .trailing).opacity(0.85))
-            .foregroundColor(.white)
-
+        ZStack(alignment: .bottom) {
             WebViewRepresentable(webView: model.webView(for: model.tabs[model.active]))
                 .id(model.tabs[model.active].id)
+                .ignoresSafeArea(edges: .bottom)
+
+            // Barra inferior flutuante de vidro (layout original inspirado
+            // no padrão de navegadores móveis; sem marca/código de terceiros).
+            VStack(spacing: 6) {
+                HStack(spacing: 8) {
+                    if model.address.hasPrefix("https://") {
+                        Image(systemName: "lock.fill").font(.caption2)
+                    } else if model.address.hasPrefix("http://") {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption2).foregroundColor(.yellow)
+                    }
+                    TextField("Pesquisar ou digitar endereço", text: $model.address)
+                        .textFieldStyle(.plain)
+                        .font(.subheadline)
+                        .multilineTextAlignment(.center)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                        .keyboardType(.webSearch)
+                        .submitLabel(.go)
+                        .onSubmit { model.navigate(model.address) }
+                    Button { model.webView(for: model.tabs[model.active]).reload() } label: {
+                        Image(systemName: "arrow.clockwise").font(.subheadline)
+                    }
+                }
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().stroke(Color.white.opacity(0.35), lineWidth: 0.5))
+                .shadow(color: .black.opacity(0.25), radius: 12, y: 4)
+                // Deslizar na barra troca de guia.
+                .gesture(DragGesture(minimumDistance: 40).onEnded { value in
+                    if value.translation.width < -40, model.active + 1 < model.tabs.count {
+                        model.active += 1
+                        model.address = model.tabs[model.active].url?.absoluteString ?? ""
+                    } else if value.translation.width > 40, model.active > 0 {
+                        model.active -= 1
+                        model.address = model.tabs[model.active].url?.absoluteString ?? ""
+                    }
+                })
+
+                HStack {
+                    Button { model.webView(for: model.tabs[model.active]).goBack() } label: {
+                        Image(systemName: "chevron.left")
+                    }
+                    Spacer()
+                    Button { model.webView(for: model.tabs[model.active]).goForward() } label: {
+                        Image(systemName: "chevron.right")
+                    }
+                    Spacer()
+                    Button { model.newTab() } label: { Image(systemName: "plus") }
+                    Spacer()
+                    Button { sheet = .tabs } label: {
+                        ZStack {
+                            Image(systemName: "square.on.square")
+                            Text("\(model.tabs.count)").font(.caption2).offset(y: 1)
+                        }
+                    }
+                    Spacer()
+                    Menu {
+                        Button("Nova guia") { model.newTab() }
+                        Button("Adicionar aos favoritos") { model.addFavorite() }
+                        Button("Favoritos") { sheet = .favorites }
+                        Button("Histórico") { sheet = .history }
+                        Button("Downloads") { sheet = .downloads }
+                        Button(model.incognito ? "Sair do modo anônimo" : "Modo anônimo") {
+                            model.incognito.toggle()
+                            model.newTab()
+                        }
+                        Button(model.adblock ? "Bloqueador: ligado" : "Bloqueador: desligado") {
+                            model.adblock.toggle()
+                        }
+                        Button("Limpar dados de navegação", role: .destructive) {
+                            model.clearBrowsingData()
+                        }
+                        if let url = model.tabs[model.active].url {
+                            ShareLink("Compartilhar página", item: url)
+                        }
+                        Text("Muse Browser 1.20.11")
+                    } label: {
+                        Image(systemName: "ellipsis")
+                    }
+                }
+                .font(.title3)
+                .padding(.horizontal, 22).padding(.vertical, 8)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().stroke(Color.white.opacity(0.25), lineWidth: 0.5))
+                .shadow(color: .black.opacity(0.25), radius: 12, y: 4)
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 8)
+            .foregroundColor(.primary)
         }
         .alert(model.pendingExternal?.scheme == "tel" ? "Ligar para este número?"
                : model.pendingExternal?.scheme == "mailto" ? "Enviar e-mail?"
@@ -486,17 +529,49 @@ struct BrowserView: View {
                 Group {
                     switch kind {
                     case .tabs:
-                        List {
-                            ForEach(Array(model.tabs.enumerated()), id: \.element.id) { index, tab in
-                                Button(index == model.active ? "● \(tab.title)" : "○ \(tab.title)") {
-                                    model.active = index
-                                    sheet = nil
+                        ScrollView {
+                            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())],
+                                      spacing: 14) {
+                                ForEach(Array(model.tabs.enumerated()), id: \.element.id) { index, tab in
+                                    Button {
+                                        model.active = index
+                                        model.address = tab.url?.absoluteString ?? ""
+                                        sheet = nil
+                                    } label: {
+                                        VStack(alignment: .leading, spacing: 8) {
+                                            HStack {
+                                                Image(systemName: tab.isIncognito ? "eye.slash" : "globe")
+                                                Spacer()
+                                                if index == model.active {
+                                                    Image(systemName: "checkmark.circle.fill")
+                                                }
+                                            }
+                                            Text(tab.title).lineLimit(2)
+                                                .font(.subheadline).bold()
+                                            Text(tab.url?.host ?? "Página inicial")
+                                                .font(.caption).foregroundColor(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                        .frame(maxWidth: .infinity, minHeight: 110, alignment: .topLeading)
+                                        .padding(12)
+                                        .background(.ultraThinMaterial,
+                                                    in: RoundedRectangle(cornerRadius: 18))
+                                        .overlay(RoundedRectangle(cornerRadius: 18)
+                                            .stroke(index == model.active ? Color.accentColor
+                                                    : Color.white.opacity(0.25), lineWidth: 1.5))
+                                    }
+                                    .buttonStyle(.plain)
                                 }
                             }
-                            Button("＋ Nova guia") { model.newTab(); sheet = nil }
-                            Button("Fechar guia atual", role: .destructive) {
-                                model.closeTab(); sheet = nil
+                            .padding()
+                            HStack {
+                                Button("＋ Nova guia") { model.newTab(); sheet = nil }
+                                Spacer()
+                                Button("Fechar guia atual", role: .destructive) {
+                                    model.closeTab(); sheet = nil
+                                }
                             }
+                            .padding(.horizontal)
                         }
                     case .favorites:
                         pageList(model.favorites)
