@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 import WebKit
 
-// Muse Browser iOS 1.20.10 — SwiftUI + WKWebView (WebKit, regra da Apple:
+// Muse Browser iOS 1.20.11 — SwiftUI + WKWebView (WebKit, regra da Apple:
 // nenhum outro motor é permitido no iPhone; sem extensões do Chrome).
 
 @main
@@ -16,6 +16,7 @@ struct Tab: Identifiable {
     let id = UUID()
     var url: URL?
     var title: String = "Nova guia"
+    var isIncognito: Bool = false
 }
 
 struct SavedPage: Identifiable, Codable {
@@ -50,15 +51,41 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     @Published var downloads: [DownloadRecord] = BrowserModel.load("downloads")
     var webViews: [UUID: WKWebView] = [:]
     private var downloadIDs: [ObjectIdentifier: UUID] = [:]
+    private var downloadIncognito: [ObjectIdentifier: Bool] = [:]
+    private var lastExternalAt = Date.distantPast
 
+    private static func storeURL(_ key: String) -> URL? {
+        guard let dir = FileManager.default.urls(for: .applicationSupportDirectory,
+                                                 in: .userDomainMask).first else { return nil }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("muse-\(key).json")
+    }
     private static func load<T: Decodable>(_ key: String) -> [T] {
+        if let file = storeURL(key), let data = try? Data(contentsOf: file),
+           let value = try? JSONDecoder().decode([T].self, from: data) { return value }
+        // Migração: dados antigos no UserDefaults.
         guard let data = UserDefaults.standard.data(forKey: key),
               let value = try? JSONDecoder().decode([T].self, from: data) else { return [] }
         return value
     }
     private func save<T: Encodable>(_ value: [T], _ key: String) {
-        if let data = try? JSONEncoder().encode(value) {
-            UserDefaults.standard.set(data, forKey: key)
+        guard let data = try? JSONEncoder().encode(value), let file = Self.storeURL(key) else { return }
+        try? data.write(to: file, options: [.atomic, .completeUntilFirstUserAuthentication])
+        UserDefaults.standard.removeObject(forKey: key)
+    }
+    func clearBrowsingData() {
+        WKWebsiteDataStore.default().removeData(
+            ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) {}
+        history = []; downloads = []
+        save(history, "history"); save(downloads, "downloads")
+        for key in ["history", "downloads"] {
+            if let file = Self.storeURL(key) { try? FileManager.default.removeItem(at: file) }
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Downloads", isDirectory: true)
+        if let items = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+            for item in items { try? FileManager.default.removeItem(at: item) }
         }
     }
 
@@ -66,7 +93,8 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         if let existing = webViews[tab.id] { return existing }
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
-        if incognito { config.websiteDataStore = .nonPersistent() }
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        if tab.isIncognito { config.websiteDataStore = .nonPersistent() }
         let web = WKWebView(frame: .zero, configuration: config)
         web.allowsBackForwardNavigationGestures = true
         web.navigationDelegate = self
@@ -102,7 +130,7 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     }
 
     func newTab(url: URL? = nil) {
-        tabs.append(Tab(url: url))
+        tabs.append(Tab(url: url, isIncognito: incognito))
         active = tabs.count - 1
         address = url?.absoluteString ?? ""
     }
@@ -110,7 +138,7 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     func closeTab() {
         webViews[tabs[active].id] = nil
         tabs.remove(at: active)
-        if tabs.isEmpty { tabs = [Tab(url: nil)] }
+        if tabs.isEmpty { tabs = [Tab(url: nil, isIncognito: incognito)] }
         active = min(active, tabs.count - 1)
     }
 
@@ -125,13 +153,22 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
 
     // MARK: WKNavigationDelegate
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        guard let url = webView.url, url.scheme == "http" || url.scheme == "https" else { return }
-        if let index = tabs.firstIndex(where: { webViews[$0.id] === webView }) {
+        guard let url = webView.url else { return }
+        let index = tabs.firstIndex(where: { webViews[$0.id] === webView })
+        if url.scheme != "http" && url.scheme != "https" {
+            // Nunca manter URL https anterior sobre data:/about:/blob: (spoofing).
+            if let index {
+                tabs[index].url = nil
+                if index == active { address = url.scheme == "about" ? "about:blank" : "" }
+            }
+            return
+        }
+        if let index {
             tabs[index].url = url
             tabs[index].title = webView.title ?? url.host ?? "Página"
             if index == active { address = url.absoluteString }
         }
-        if !incognito {
+        if let index, !tabs[index].isIncognito {
             history.removeAll { $0.url == url.absoluteString }
             history.insert(SavedPage(title: webView.title ?? url.absoluteString,
                                      url: url.absoluteString), at: 0)
@@ -151,8 +188,9 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         if scheme == "http" || scheme == "https" {
             if navigationAction.shouldPerformDownload {
                 decisionHandler(.download)
-            } else if navigationAction.navigationType == .linkActivated
-                        || navigationAction.targetFrame == nil {
+            } else if (navigationAction.targetFrame?.isMainFrame ?? true)
+                        && (navigationAction.navigationType == .linkActivated
+                            || navigationAction.targetFrame == nil) {
                 // Toque em link http/https (atalhos da tela inicial incluídos):
                 // cancelar e carregar programaticamente na MESMA guia. Um toque
                 // direto deixaria o iOS tratar como universal link e abrir o
@@ -168,11 +206,21 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         if ["tel", "mailto", "sms", "facetime", "facetime-audio"].contains(scheme) {
             // Esquema externo real: só sai do navegador com confirmação.
             decisionHandler(.cancel)
-            pendingExternal = url
+            if pendingExternal == nil,
+               Date().timeIntervalSince(lastExternalAt) > 2 {
+                lastExternalAt = Date()
+                pendingExternal = url
+            }
             return
         }
         if ["about", "data", "blob"].contains(scheme) {
-            decisionHandler(.allow)
+            // data:text/html no quadro principal facilita spoofing: bloqueia.
+            let mainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+            if scheme == "data" && mainFrame {
+                decisionHandler(.cancel)
+            } else {
+                decisionHandler(.allow)
+            }
             return
         }
         // Qualquer outro esquema (apps de terceiros etc.) não abre sozinho.
@@ -199,18 +247,22 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     }
 
     func webView(_ webView: WKWebView, navigationAction: WKNavigationAction,
-                 didBecome download: WKDownload) { start(download) }
+                 didBecome download: WKDownload) { start(download, from: webView) }
     func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse,
-                 didBecome download: WKDownload) { start(download) }
+                 didBecome download: WKDownload) { start(download, from: webView) }
 
-    private func start(_ download: WKDownload) {
+    private func start(_ download: WKDownload, from webView: WKWebView) {
         download.delegate = self
+        let tabIncognito = tabs.first(where: { webViews[$0.id] === webView })?.isIncognito ?? false
+        downloadIncognito[ObjectIdentifier(download)] = tabIncognito
         let record = DownloadRecord(
             name: download.originalRequest?.url?.lastPathComponent ?? "download",
-            url: download.originalRequest?.url?.absoluteString ?? "")
+            url: tabIncognito ? "" : (download.originalRequest?.url?.absoluteString ?? ""))
         downloadIDs[ObjectIdentifier(download)] = record.id
-        downloads.insert(record, at: 0)
-        save(downloads, "downloads")
+        if !tabIncognito {
+            downloads.insert(record, at: 0)
+            save(downloads, "downloads")
+        }
     }
 
     // MARK: WKDownloadDelegate
@@ -221,7 +273,7 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Downloads", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        var dest = dir.appendingPathComponent(suggestedFilename)
+        var dest = dir.appendingPathComponent(Self.safeFilename(suggestedFilename))
         var n = 1
         while FileManager.default.fileExists(atPath: dest.path) {
             let ext = dest.pathExtension
@@ -229,10 +281,16 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
             dest = dir.appendingPathComponent(ext.isEmpty ? "\(base) (\(n))" : "\(base) (\(n)).\(ext)")
             n += 1
         }
-        if let id = downloadIDs[ObjectIdentifier(download)],
+        if downloadIncognito[ObjectIdentifier(download)] != true,
+           let id = downloadIDs[ObjectIdentifier(download)],
            let index = downloads.firstIndex(where: { $0.id == id }) {
             downloads[index].name = dest.lastPathComponent
             save(downloads, "downloads")
+        }
+        // Confirma destino dentro de Downloads (path traversal).
+        let base = dir.standardizedFileURL.path + "/"
+        if !dest.standardizedFileURL.path.hasPrefix(base) {
+            dest = dir.appendingPathComponent("download")
         }
         completionHandler(dest)
     }
@@ -241,8 +299,22 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     func download(_ download: WKDownload, didFailWithError error: Error,
                   resumeData: Data?) { finish(download, failed: true) }
 
+    static func safeFilename(_ raw: String) -> String {
+        var name = URL(fileURLWithPath: raw).lastPathComponent
+        name = name.replacingOccurrences(of: "\\", with: "_")
+        let bidi: Set<UnicodeScalar> = ["\u{202A}","\u{202B}","\u{202C}","\u{202D}","\u{202E}",
+                                        "\u{2066}","\u{2067}","\u{2068}","\u{2069}"]
+        name = String(name.unicodeScalars.filter { $0.value >= 0x20 && $0.value != 0x7F && !bidi.contains($0) })
+        name = name.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        if name.isEmpty || name == ".." { return "download" }
+        if name.count > 180 { name = String(name.prefix(180)) }
+        return name
+    }
+
     private func finish(_ download: WKDownload, failed: Bool) {
-        guard let id = downloadIDs.removeValue(forKey: ObjectIdentifier(download)),
+        let wasIncognito = downloadIncognito.removeValue(forKey: ObjectIdentifier(download)) == true
+        guard !wasIncognito,
+              let id = downloadIDs.removeValue(forKey: ObjectIdentifier(download)),
               let index = downloads.firstIndex(where: { $0.id == id }) else { return }
         downloads[index].done = !failed
         downloads[index].failed = failed
@@ -314,7 +386,7 @@ enum HomePage {
     a{background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.35);border-radius:20px;box-shadow:inset 0 1px 0 rgba(255,255,255,.45),0 8px 24px rgba(0,0,0,.25);backdrop-filter:blur(8px);
     padding:16px 4px;text-align:center;color:#fff;text-decoration:none;font-size:13px}
     a b{display:block;font-size:22px;margin-bottom:6px}</style></head><body>
-    <h1>Muse Browser</h1><p>1.20.10 · rápido e sem anúncios</p><div class='grid'>
+    <h1>Muse Browser</h1><p>1.20.11 · rápido e sem anúncios</p><div class='grid'>
     <a href='https://www.google.com'><b>G</b>Google</a>
     <a href='https://www.youtube.com'><b>▶</b>YouTube</a>
     <a href='https://tudodbom.varejofacil.com'><b>V</b>Varejo Fácil</a>
@@ -346,6 +418,12 @@ struct BrowserView: View {
             HStack(spacing: 10) {
                 Button("‹") { model.webView(for: model.tabs[model.active]).goBack() }
                 Button("⟳") { model.webView(for: model.tabs[model.active]).reload() }
+                if model.address.hasPrefix("https://") {
+                    Image(systemName: "lock.fill").font(.caption)
+                } else if model.address.hasPrefix("http://") {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption).foregroundColor(.yellow)
+                }
                 TextField("Pesquisar ou digitar endereço", text: $model.address)
                     .textFieldStyle(.plain)
                     .padding(.horizontal, 14).padding(.vertical, 8)
@@ -369,15 +447,13 @@ struct BrowserView: View {
                     Button(model.adblock ? "Bloqueador: ligado" : "Bloqueador: desligado") {
                         model.adblock.toggle()
                     }
-                    Button("Limpar dados de navegação") {
-                        WKWebsiteDataStore.default().removeData(
-                            ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
-                            modifiedSince: .distantPast) {}
+                    Button("Limpar dados de navegação", role: .destructive) {
+                        model.clearBrowsingData()
                     }
                     if let url = model.tabs[model.active].url {
                         ShareLink("Compartilhar página", item: url)
                     }
-                    Text("Muse Browser 1.20.10")
+                    Text("Muse Browser 1.20.11")
                 }
             }
             .padding(10)
@@ -390,7 +466,9 @@ struct BrowserView: View {
             WebViewRepresentable(webView: model.webView(for: model.tabs[model.active]))
                 .id(model.tabs[model.active].id)
         }
-        .alert("Abrir fora do Muse Browser?",
+        .alert(model.pendingExternal?.scheme == "tel" ? "Ligar para este número?"
+               : model.pendingExternal?.scheme == "mailto" ? "Enviar e-mail?"
+               : "Abrir fora do Muse Browser?",
                isPresented: Binding(get: { model.pendingExternal != nil },
                                     set: { if !$0 { model.pendingExternal = nil } })) {
             Button("Cancelar", role: .cancel) { model.pendingExternal = nil }
