@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Gera WKContentRuleList JSON a partir das listas compiladas do Muse Browser.
 Uso: python3 tools/gerar_regras.py <pasta assets/adblock>
-Divide hosts em 4 listas (~48k cada) p/ ficar abaixo do limite do WebKit."""
+Divide hosts em 6 listas (~47k cada) p/ ficar abaixo do limite do WebKit."""
 import gzip, json, re, sys, os
 src = sys.argv[1] if len(sys.argv)>1 else os.path.expanduser('~/workspace/muse-browser/assets/adblock')
 out = os.path.join(os.path.dirname(__file__),'..','MuseBrowser')
@@ -21,7 +21,7 @@ hosts=sorted({h for h in hosts if h not in exc and not is_never(h) and re.fullma
 def esc(s): return re.escape(s)
 def host_rule(h):
     return {"trigger":{"url-filter":r"^https?://([a-z0-9-]+\.)*"+esc(h)+r"([/:?#]|$)","load-type":["third-party"]},"action":{"type":"block"}}
-chunks=4; per=(len(hosts)+chunks-1)//chunks
+chunks=6; per=(len(hosts)+chunks-1)//chunks
 for i in range(chunks):
     part=hosts[i*per:(i+1)*per]
     json.dump([host_rule(h) for h in part],open(os.path.join(out,f'adblock-hosts-{i+1}.json'),'w'),separators=(',',':'))
@@ -30,8 +30,9 @@ prules=[]
 for p in paths:
     if '/' not in p: continue
     host,path=p.split('/',1)
-    if is_never(host): continue
-    prules.append({"trigger":{"url-filter":r"^https?://([a-z0-9-]+\.)*"+esc(host)+r"/"+esc(path),"load-type":["third-party"]},"action":{"type":"block"}})
+    if host in ('googlevideo.com','ytimg.com','ggpht.com') or host.endswith(('.googlevideo.com','.ytimg.com','.ggpht.com')): continue
+    # regra host+caminho dispara tambem em primeira parte (youtube.com/pagead/ etc.)
+    prules.append({"trigger":{"url-filter":r"^https?://([a-z0-9-]+\.)*"+esc(host)+r"/"+esc(path)},"action":{"type":"block"}})
 json.dump(prules,open(os.path.join(out,'adblock-paths.json'),'w'),separators=(',',':'));print('adblock-paths.json',len(prules))
 allow=['*'+d for d in never]
 crules=[]

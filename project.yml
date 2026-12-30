@@ -10,8 +10,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: br.com.muse.browser
-        MARKETING_VERSION: "1.17.8"
-        CURRENT_PROJECT_VERSION: "1178"
+        MARKETING_VERSION: "1.20.9"
+        CURRENT_PROJECT_VERSION: "1209"
         INFOPLIST_KEY_UILaunchStoryboardName: ""
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: true
         INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight

@@ -1,7 +1,7 @@
 import SwiftUI
 import WebKit
 
-// Muse Browser iOS 1.17.8 — SwiftUI + WKWebView (WebKit, regra da Apple:
+// Muse Browser iOS 1.20.9 — SwiftUI + WKWebView (WebKit, regra da Apple:
 // nenhum outro motor é permitido no iPhone; sem extensões do Chrome).
 
 @main
@@ -208,6 +208,7 @@ enum Adblock {
     // Listas divididas: cada uma abaixo do limite de regras do WebKit.
     private static let files = ["adblock-hosts-1", "adblock-hosts-2",
                                 "adblock-hosts-3", "adblock-hosts-4",
+                                "adblock-hosts-5", "adblock-hosts-6",
                                 "adblock-paths", "adblock-cosmetic"]
     private static var compiled: [WKContentRuleList] = []
     private static var compiling = false
@@ -249,7 +250,7 @@ enum Adblock {
             compileNext(index + 1); return
         }
         WKContentRuleListStore.default().compileContentRuleList(
-            forIdentifier: "muse-\(name)-1.17.8", encodedContentRuleList: json
+            forIdentifier: "muse-\(name)-1.20.9", encodedContentRuleList: json
         ) { list, _ in
             if let list { compiled.append(list) }
             compileNext(index + 1)
@@ -264,10 +265,10 @@ enum HomePage {
     color:#fff;min-height:100vh;display:flex;flex-direction:column;align-items:center;padding:48px 20px;box-sizing:border-box}
     h1{font-size:34px;margin:0 0 4px}p{opacity:.75;margin:0 0 28px}
     .grid{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;width:100%;max-width:480px}
-    a{background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.25);border-radius:16px;
+    a{background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.35);border-radius:20px;box-shadow:inset 0 1px 0 rgba(255,255,255,.45),0 8px 24px rgba(0,0,0,.25);backdrop-filter:blur(8px);
     padding:16px 4px;text-align:center;color:#fff;text-decoration:none;font-size:13px}
     a b{display:block;font-size:22px;margin-bottom:6px}</style></head><body>
-    <h1>Muse Browser</h1><p>1.17.8 · rápido e sem anúncios</p><div class='grid'>
+    <h1>Muse Browser</h1><p>1.20.9 · rápido e sem anúncios</p><div class='grid'>
     <a href='https://www.google.com'><b>G</b>Google</a>
     <a href='https://www.youtube.com'><b>▶</b>YouTube</a>
     <a href='https://tudodbom.varejofacil.com'><b>V</b>Varejo Fácil</a>
@@ -300,7 +301,10 @@ struct BrowserView: View {
                 Button("‹") { model.webView(for: model.tabs[model.active]).goBack() }
                 Button("⟳") { model.webView(for: model.tabs[model.active]).reload() }
                 TextField("Pesquisar ou digitar endereço", text: $model.address)
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(.plain)
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().stroke(Color.white.opacity(0.35), lineWidth: 0.5))
                     .autocapitalization(.none)
                     .disableAutocorrection(true)
                     .keyboardType(.webSearch)
@@ -327,11 +331,14 @@ struct BrowserView: View {
                     if let url = model.tabs[model.active].url {
                         ShareLink("Compartilhar página", item: url)
                     }
-                    Text("Muse Browser 1.17.8")
+                    Text("Muse Browser 1.20.9")
                 }
             }
             .padding(10)
-            .background(Color(red: 0.09, green: 0.07, blue: 0.17))
+            .background(.ultraThinMaterial)
+            .background(LinearGradient(colors: [Color(red: 0.16, green: 0.10, blue: 0.35),
+                                                Color(red: 0.05, green: 0.16, blue: 0.25)],
+                                       startPoint: .leading, endPoint: .trailing).opacity(0.85))
             .foregroundColor(.white)
 
             WebViewRepresentable(webView: model.webView(for: model.tabs[model.active]))

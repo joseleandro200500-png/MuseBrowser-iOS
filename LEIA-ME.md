@@ -1,4 +1,4 @@
-# Muse Browser para iOS — 1.17.8
+# Muse Browser para iOS — 1.20.9
 
 Projeto Swift/SwiftUI + WKWebView, bundle `br.com.muse.browser`.
 
@@ -6,7 +6,7 @@ Projeto Swift/SwiftUI + WKWebView, bundle `br.com.muse.browser`.
 - O motor é o **WebKit** do sistema — a Apple não permite Chromium nem
   outro motor no iPhone.
 - **Sem extensões do Chrome** (DANFe etc. não existem no iOS).
-- Instalar fora da App Store exige **AltStore/SideStore** com seu
+- Instalar fora da App Store exige **iLoader/AltStore/SideStore** com seu
   Apple ID, ou conta de desenvolvedor Apple.
 
 ## O que tem nesta versão
@@ -16,10 +16,11 @@ Projeto Swift/SwiftUI + WKWebView, bundle `br.com.muse.browser`.
   aparelho; arquivos baixados vão para Documentos/Downloads do app.
 - **Bloqueador de anúncios embutido** (`WKContentRuleList`), ligado
   por padrão, com botão liga/desliga no menu ⋮:
-  - ~191,8 mil domínios de anúncio/rastreio (EasyList/EasyPrivacy/
-    AdGuard, listas compiladas em 2026-12-23), divididos em 4 listas
-    de ~48 mil regras para ficar abaixo do limite do WebKit, mais
-    ~10 mil regras de endereço e 3.928 seletores cosméticos.
+  - ~281,5 mil domínios de anúncio/rastreio (EasyList/EasyPrivacy/
+    AdGuard, listas compiladas em 2026-12-27, as mesmas do Windows/Android 1.20.9), divididos em 6 listas
+    de ~47 mil regras para ficar abaixo do limite do WebKit, mais
+    ~13,8 mil regras de endereço (disparam também em primeira parte,
+    ex.: youtube.com/pagead/) e ~15,8 mil seletores cosméticos.
   - Só bloqueia recurso de **terceira parte**; infraestrutura de
     vídeo (googlevideo/ytimg/ggpht) nunca é bloqueada, para o
     YouTube não pausar. Varejo Fácil, gov.br e bancos ficam fora do
@@ -36,7 +37,7 @@ Projeto Swift/SwiftUI + WKWebView, bundle `br.com.muse.browser`.
    Muse Browser iOS → Run workflow**).
 2. Quando terminar, baixe o artefato **MuseBrowser-ipa** e
    descompacte: dentro está o `MuseBrowser.ipa` **sem assinatura**
-   (é assim mesmo; quem assina é o AltStore/SideStore com seu
+   (é assim mesmo; quem assina é o iLoader/AltStore/SideStore com seu
    Apple ID).
 
 ## Instalar com AltStore (Windows ou Mac)
@@ -65,3 +66,23 @@ pasta, abra o projeto no Xcode, entre com seu Apple ID em Signing &
 Capabilities e rode no iPhone conectado. Apple ID gratuito expira
 em 7 dias; conta Apple Developer (US$ 99/ano) permite TestFlight/
 App Store sem expiração.
+
+## Instalar com iLoader (Windows)
+1. Instale o **iLoader** no PC e conecte o iPhone no cabo (confie no computador).
+2. Abra o iLoader, entre com **seu Apple ID digitado só no iLoader**
+   (nunca passe a senha por chat) e escolha o `MuseBrowser.ipa`.
+3. No iPhone: **Ajustes → Geral → VPN e Gerenciamento de Dispositivo**
+   → confie no seu Apple ID.
+4. Apple ID gratuito: o app vale **7 dias** e depois precisa reinstalar/
+   renovar pelo iLoader; limite da Apple de 3 apps sideloaded por vez
+   (o próprio iLoader/AltStore conta). Conta Apple Developer paga
+   (US$ 99/ano) vale 1 ano.
+
+## Novidades 1.20.9
+- Versão alinhada com Windows/Android 1.20.9.
+- Bloqueador com as listas atuais (281.490 hosts em 6 listas +
+  13.813 regras de endereço + cosmético), googlevideo/ytimg/ggpht
+  nunca bloqueados.
+- Liquid Glass leve: barra em material translúcido nativo
+  (ultraThinMaterial), endereço em cápsula de vidro, tela inicial
+  com cartões de vidro. Ícone do app incluído.
