@@ -1,4 +1,4 @@
-# Muse Browser para iOS — 1.20.10
+# Muse Browser para iOS — 1.20.11
 
 Projeto Swift/SwiftUI + WKWebView, bundle `br.com.muse.browser`.
 
