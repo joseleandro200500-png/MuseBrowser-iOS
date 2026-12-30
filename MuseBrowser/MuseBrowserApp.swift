@@ -1,7 +1,8 @@
 import SwiftUI
+import UIKit
 import WebKit
 
-// Muse Browser iOS 1.20.9 — SwiftUI + WKWebView (WebKit, regra da Apple:
+// Muse Browser iOS 1.20.10 — SwiftUI + WKWebView (WebKit, regra da Apple:
 // nenhum outro motor é permitido no iPhone; sem extensões do Chrome).
 
 @main
@@ -31,7 +32,9 @@ struct DownloadRecord: Identifiable, Codable {
     var failed: Bool = false
 }
 
-final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKDownloadDelegate {
+final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
+    /// Esquema externo real (tel:, mailto:...) aguardando confirmação do usuário.
+    @Published var pendingExternal: URL?
     @Published var tabs: [Tab] = [Tab(url: nil)]
     @Published var active = 0
     @Published var address = ""
@@ -67,6 +70,7 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKDo
         let web = WKWebView(frame: .zero, configuration: config)
         web.allowsBackForwardNavigationGestures = true
         web.navigationDelegate = self
+        web.uiDelegate = self
         if adblock { Adblock.apply(to: web) }
         if let url = tab.url {
             web.load(URLRequest(url: url))
@@ -139,11 +143,53 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKDo
     func webView(_ webView: WKWebView,
                  decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        if navigationAction.shouldPerformDownload {
-            decisionHandler(.download)
-        } else {
+        guard let url = navigationAction.request.url,
+              let scheme = url.scheme?.lowercased() else {
             decisionHandler(.allow)
+            return
         }
+        if scheme == "http" || scheme == "https" {
+            if navigationAction.shouldPerformDownload {
+                decisionHandler(.download)
+            } else if navigationAction.navigationType == .linkActivated
+                        || navigationAction.targetFrame == nil {
+                // Toque em link http/https (atalhos da tela inicial incluídos):
+                // cancelar e carregar programaticamente na MESMA guia. Um toque
+                // direto deixaria o iOS tratar como universal link e abrir o
+                // app externo (Google, YouTube, Instagram...); o load
+                // programático não dispara universal link e fica no navegador.
+                decisionHandler(.cancel)
+                webView.load(navigationAction.request)
+            } else {
+                decisionHandler(.allow)
+            }
+            return
+        }
+        if ["tel", "mailto", "sms", "facetime", "facetime-audio"].contains(scheme) {
+            // Esquema externo real: só sai do navegador com confirmação.
+            decisionHandler(.cancel)
+            pendingExternal = url
+            return
+        }
+        if ["about", "data", "blob"].contains(scheme) {
+            decisionHandler(.allow)
+            return
+        }
+        // Qualquer outro esquema (apps de terceiros etc.) não abre sozinho.
+        decisionHandler(.cancel)
+    }
+
+    // window.open / target="_blank": carrega na mesma guia, nunca fora.
+    func webView(_ webView: WKWebView,
+                 createWebViewWith configuration: WKWebViewConfiguration,
+                 for navigationAction: WKNavigationAction,
+                 windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if let url = navigationAction.request.url,
+           let scheme = url.scheme?.lowercased(),
+           scheme == "http" || scheme == "https" {
+            webView.load(navigationAction.request)
+        }
+        return nil
     }
 
     func webView(_ webView: WKWebView,
@@ -268,7 +314,7 @@ enum HomePage {
     a{background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.35);border-radius:20px;box-shadow:inset 0 1px 0 rgba(255,255,255,.45),0 8px 24px rgba(0,0,0,.25);backdrop-filter:blur(8px);
     padding:16px 4px;text-align:center;color:#fff;text-decoration:none;font-size:13px}
     a b{display:block;font-size:22px;margin-bottom:6px}</style></head><body>
-    <h1>Muse Browser</h1><p>1.20.9 · rápido e sem anúncios</p><div class='grid'>
+    <h1>Muse Browser</h1><p>1.20.10 · rápido e sem anúncios</p><div class='grid'>
     <a href='https://www.google.com'><b>G</b>Google</a>
     <a href='https://www.youtube.com'><b>▶</b>YouTube</a>
     <a href='https://tudodbom.varejofacil.com'><b>V</b>Varejo Fácil</a>
@@ -331,7 +377,7 @@ struct BrowserView: View {
                     if let url = model.tabs[model.active].url {
                         ShareLink("Compartilhar página", item: url)
                     }
-                    Text("Muse Browser 1.20.9")
+                    Text("Muse Browser 1.20.10")
                 }
             }
             .padding(10)
@@ -343,6 +389,19 @@ struct BrowserView: View {
 
             WebViewRepresentable(webView: model.webView(for: model.tabs[model.active]))
                 .id(model.tabs[model.active].id)
+        }
+        .alert("Abrir fora do Muse Browser?",
+               isPresented: Binding(get: { model.pendingExternal != nil },
+                                    set: { if !$0 { model.pendingExternal = nil } })) {
+            Button("Cancelar", role: .cancel) { model.pendingExternal = nil }
+            Button("Abrir") {
+                if let url = model.pendingExternal {
+                    UIApplication.shared.open(url)
+                }
+                model.pendingExternal = nil
+            }
+        } message: {
+            Text(model.pendingExternal?.absoluteString ?? "")
         }
         .sheet(item: $sheet) { kind in
             NavigationView {

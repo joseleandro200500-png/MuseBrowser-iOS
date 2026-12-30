@@ -1,4 +1,4 @@
-# Muse Browser para iOS — 1.20.9
+# Muse Browser para iOS — 1.20.10
 
 Projeto Swift/SwiftUI + WKWebView, bundle `br.com.muse.browser`.
 
@@ -17,7 +17,7 @@ Projeto Swift/SwiftUI + WKWebView, bundle `br.com.muse.browser`.
 - **Bloqueador de anúncios embutido** (`WKContentRuleList`), ligado
   por padrão, com botão liga/desliga no menu ⋮:
   - ~281,5 mil domínios de anúncio/rastreio (EasyList/EasyPrivacy/
-    AdGuard, listas compiladas em 2026-12-27, as mesmas do Windows/Android 1.20.9), divididos em 6 listas
+    AdGuard, listas compiladas em 2026-12-27, as mesmas do Windows/Android 1.20.10), divididos em 6 listas
     de ~47 mil regras para ficar abaixo do limite do WebKit, mais
     ~13,8 mil regras de endereço (disparam também em primeira parte,
     ex.: youtube.com/pagead/) e ~15,8 mil seletores cosméticos.
@@ -78,11 +78,18 @@ App Store sem expiração.
    (o próprio iLoader/AltStore conta). Conta Apple Developer paga
    (US$ 99/ano) vale 1 ano.
 
-## Novidades 1.20.9
-- Versão alinhada com Windows/Android 1.20.9.
+## Novidades 1.20.10
+- Versão alinhada com Windows/Android 1.20.10.
 - Bloqueador com as listas atuais (281.490 hosts em 6 listas +
   13.813 regras de endereço + cosmético), googlevideo/ytimg/ggpht
   nunca bloqueados.
 - Liquid Glass leve: barra em material translúcido nativo
   (ultraThinMaterial), endereço em cápsula de vidro, tela inicial
   com cartões de vidro. Ícone do app incluído.
+
+## Novidades 1.20.10
+- Correção: toque nos atalhos da tela inicial (e em qualquer link
+  http/https) navega dentro do Muse Browser, na mesma guia — o iOS
+  não abre mais o app externo (Google/YouTube/Instagram...) via
+  universal link. Só esquemas externos reais (tel:, mailto:, sms:)
+  saem do navegador, e com confirmação.
