@@ -70,7 +70,7 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     }
     private func save<T: Encodable>(_ value: [T], _ key: String) {
         guard let data = try? JSONEncoder().encode(value), let file = Self.storeURL(key) else { return }
-        try? data.write(to: file, options: [.atomic, .completeUntilFirstUserAuthentication])
+        try? data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         UserDefaults.standard.removeObject(forKey: key)
     }
     func clearBrowsingData() {
