@@ -361,6 +361,7 @@ enum Adblock {
     private static var compiled: [WKContentRuleList] = []
     private static var compiling = false
     private static var waiting: [WeakWebView] = []
+    private static let applied = NSMapTable<WKWebView, NSNumber>.weakToStrongObjects()
 
     private final class WeakWebView {
         weak var web: WKWebView?
@@ -386,6 +387,7 @@ enum Adblock {
             apply(to: web)
             web.reload()
         } else {
+            applied.removeObject(forKey: web)
             web.configuration.userContentController.removeAllContentRuleLists()
             web.reload()
         }
@@ -393,7 +395,8 @@ enum Adblock {
 
     private static func attach(_ lists: [WKContentRuleList], to web: WKWebView) {
         // Anexar a mesma lista duas vezes é desnecessário; controla por guia.
-        guard web.configuration.userContentController.contentRuleLists.isEmpty else { return }
+        guard applied.object(forKey: web) == nil else { return }
+        applied.setObject(NSNumber(value: true), forKey: web)
         for list in lists { web.configuration.userContentController.add(list) }
     }
 
@@ -409,7 +412,7 @@ enum Adblock {
         // 1) Cache do WebKit: listas compiladas em aberturas anteriores
         //    voltam sem reler os ~41 MB de JSON nem recompilar nada.
         //    (O identificador é o mesmo desde a 1.20.9 de propósito.)
-        WKContentRuleListStore.default().lookupContentRuleList(
+        WKContentRuleListStore.default().lookUpContentRuleList(
             forIdentifier: identifier
         ) { list, _ in
             if let list {
