@@ -1,4 +1,4 @@
-# Muse Browser para iOS — 1.20.11
+# Muse Browser para iOS — 1.20.12
 
 Projeto Swift/SwiftUI + WKWebView, bundle `br.com.muse.browser`.
 
@@ -77,6 +77,25 @@ App Store sem expiração.
    renovar pelo iLoader; limite da Apple de 3 apps sideloaded por vez
    (o próprio iLoader/AltStore conta). Conta Apple Developer paga
    (US$ 99/ano) vale 1 ano.
+
+## Novidades 1.20.12 (estável)
+- Abertura reforçada (relato de abrir e fechar sozinho): o bloqueador
+  agora reaproveita as listas já compiladas no cache do WebKit em vez
+  de reler ~41 MB de JSON e recompilar tudo a cada abertura; na
+  primeira instalação a leitura/compilação é assíncrona, fora da
+  thread principal, sem travar a primeira tela.
+- Modo seguro automático: se uma abertura não estabilizar, na
+  seguinte o bloqueador fica pausado só naquela sessão (aviso no
+  menu ⋮) para quebrar ciclo de crash; ligar/desligar no menu
+  reaplica na hora.
+- Descrições de uso de câmera/microfone/localização/fotos no
+  Info.plist e pedido de permissão do sistema para câmera/microfone
+  de sites (sem isso o iOS pode derrubar o app quando um site pede).
+- Guardas de índice de guia e de pasta de documentos.
+- Layout Safari-style, bloqueador e segurança da 1.20.11 mantidos.
+- Se mesmo assim abrir e fechar na hora, o mais provável é a
+  assinatura gratuita vencida/revogada: reinstale por cima pelo
+  iLoader (Apple ID digitado só no iLoader).
 
 ## Novidades 1.20.10
 - Versão alinhada com Windows/Android 1.20.10.

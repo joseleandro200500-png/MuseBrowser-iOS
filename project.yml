@@ -10,9 +10,13 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: br.com.muse.browser
-        MARKETING_VERSION: "1.20.11"
-        CURRENT_PROJECT_VERSION: "1211"
+        MARKETING_VERSION: "1.20.12"
+        CURRENT_PROJECT_VERSION: "1212"
         INFOPLIST_KEY_UILaunchStoryboardName: ""
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: true
         INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
         GENERATE_INFOPLIST_FILE: true
+        INFOPLIST_KEY_NSCameraUsageDescription: "Um site pediu acesso à câmera."
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: "Um site pediu acesso ao microfone."
+        INFOPLIST_KEY_NSLocationWhenInUseUsageDescription: "Um site pediu sua localização."
+        INFOPLIST_KEY_NSPhotoLibraryUsageDescription: "Escolher uma foto para enviar a um site."

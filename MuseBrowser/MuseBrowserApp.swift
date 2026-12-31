@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 import WebKit
 
-// Muse Browser iOS 1.20.11 — SwiftUI + WKWebView (WebKit, regra da Apple:
+// Muse Browser iOS 1.20.12 — SwiftUI + WKWebView (WebKit, regra da Apple:
 // nenhum outro motor é permitido no iPhone; sem extensões do Chrome).
 
 @main
@@ -49,10 +49,26 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     @Published var favorites: [SavedPage] = BrowserModel.load("favorites")
     @Published var history: [SavedPage] = BrowserModel.load("history")
     @Published var downloads: [DownloadRecord] = BrowserModel.load("downloads")
+    /// A abertura anterior não chegou a estabilizar (fechou sozinho):
+    /// nesta sessão o bloqueador não é aplicado automaticamente, para
+    /// quebrar um possível ciclo de crash na compilação das listas.
+    /// Ligar/desligar o bloqueador no menu volta a aplicar na hora.
+    @Published private(set) var safeMode = false
     var webViews: [UUID: WKWebView] = [:]
     private var downloadIDs: [ObjectIdentifier: UUID] = [:]
     private var downloadIncognito: [ObjectIdentifier: Bool] = [:]
     private var lastExternalAt = Date.distantPast
+
+    override init() {
+        super.init()
+        let defaults = UserDefaults.standard
+        safeMode = defaults.bool(forKey: "muse.launchIncomplete")
+        defaults.set(true, forKey: "muse.launchIncomplete")
+        // Sobreviveu aos primeiros segundos: abertura considerada boa.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+            defaults.set(false, forKey: "muse.launchIncomplete")
+        }
+    }
 
     private static func storeURL(_ key: String) -> URL? {
         guard let dir = FileManager.default.urls(for: .applicationSupportDirectory,
@@ -82,8 +98,9 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
             if let file = Self.storeURL(key) { try? FileManager.default.removeItem(at: file) }
             UserDefaults.standard.removeObject(forKey: key)
         }
-        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Downloads", isDirectory: true)
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = documents.appendingPathComponent("Downloads", isDirectory: true)
         if let items = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
             for item in items { try? FileManager.default.removeItem(at: item) }
         }
@@ -99,7 +116,7 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         web.allowsBackForwardNavigationGestures = true
         web.navigationDelegate = self
         web.uiDelegate = self
-        if adblock { Adblock.apply(to: web) }
+        if adblock && !safeMode { Adblock.apply(to: web) }
         if let url = tab.url {
             web.load(URLRequest(url: url))
         } else {
@@ -123,7 +140,7 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
             let query = text.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? text
             url = URL(string: "https://www.google.com/search?q=\(query)")
         }
-        if let url {
+        if let url, tabs.indices.contains(active) {
             tabs[active].url = url
             webView(for: tabs[active]).load(URLRequest(url: url))
         }
@@ -136,6 +153,7 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     }
 
     func closeTab() {
+        guard tabs.indices.contains(active) else { return }
         webViews[tabs[active].id] = nil
         tabs.remove(at: active)
         if tabs.isEmpty { tabs = [Tab(url: nil, isIncognito: incognito)] }
@@ -143,7 +161,7 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     }
 
     func addFavorite() {
-        guard let url = tabs[active].url else { return }
+        guard tabs.indices.contains(active), let url = tabs[active].url else { return }
         let page = SavedPage(title: tabs[active].title, url: url.absoluteString)
         if !favorites.contains(where: { $0.url == page.url }) {
             favorites.append(page)
@@ -240,6 +258,17 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         return nil
     }
 
+    // Câmera/microfone pedidos por um site: o sistema pergunta ao usuário
+    // (as descrições de uso estão no Info.plist; sem elas o iOS derruba
+    // o app na hora do pedido).
+    func webView(_ webView: WKWebView,
+                 requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+                 initiatedByFrame frame: WKFrameInfo,
+                 type: WKMediaCaptureType,
+                 decisionHandler: @escaping (WKPermissionDecision) -> Void) {
+        decisionHandler(.prompt)
+    }
+
     func webView(_ webView: WKWebView,
                  decidePolicyFor navigationResponse: WKNavigationResponse,
                  decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
@@ -270,8 +299,9 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
                   decideDestinationUsing response: URLResponse,
                   suggestedFilename: String,
                   completionHandler: @escaping (URL?) -> Void) {
-        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Downloads", isDirectory: true)
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = documents.appendingPathComponent("Downloads", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var dest = dir.appendingPathComponent(Self.safeFilename(suggestedFilename))
         var n = 1
@@ -330,17 +360,25 @@ enum Adblock {
                                 "adblock-paths", "adblock-cosmetic"]
     private static var compiled: [WKContentRuleList] = []
     private static var compiling = false
-    private static var waiting: [WKWebView] = []
+    private static var waiting: [WeakWebView] = []
+
+    private final class WeakWebView {
+        weak var web: WKWebView?
+        init(_ web: WKWebView) { self.web = web }
+    }
 
     static func apply(to web: WKWebView) {
+        // Nada pesado na abertura: se as listas já estão compiladas nesta
+        // sessão, só anexa. A primeira compilação é assíncrona (abaixo),
+        // nunca bloqueia a primeira tela.
         if !compiled.isEmpty {
-            for list in compiled { web.configuration.userContentController.add(list) }
+            attach(compiled, to: web)
             return
         }
-        waiting.append(web)
+        waiting.append(WeakWebView(web))
         guard !compiling else { return }
         compiling = true
-        compileNext(0)
+        loadNext(0)
     }
 
     static func setEnabled(_ enabled: Bool, on web: WKWebView) {
@@ -353,25 +391,51 @@ enum Adblock {
         }
     }
 
-    private static func compileNext(_ index: Int) {
+    private static func attach(_ lists: [WKContentRuleList], to web: WKWebView) {
+        // Anexar a mesma lista duas vezes é desnecessário; controla por guia.
+        guard web.configuration.userContentController.contentRuleLists.isEmpty else { return }
+        for list in lists { web.configuration.userContentController.add(list) }
+    }
+
+    private static func loadNext(_ index: Int) {
         guard index < files.count else {
             compiling = false
-            let webs = waiting; waiting = []
-            for web in webs {
-                for list in compiled { web.configuration.userContentController.add(list) }
-            }
+            let webs = waiting.compactMap(\.web); waiting = []
+            for web in webs { attach(compiled, to: web) }
             return
         }
         let name = files[index]
-        guard let path = Bundle.main.path(forResource: name, ofType: "json"),
-              let json = try? String(contentsOfFile: path, encoding: .utf8) else {
-            compileNext(index + 1); return
-        }
-        WKContentRuleListStore.default().compileContentRuleList(
-            forIdentifier: "muse-\(name)-1.20.9", encodedContentRuleList: json
+        let identifier = "muse-\(name)-1.20.9"
+        // 1) Cache do WebKit: listas compiladas em aberturas anteriores
+        //    voltam sem reler os ~41 MB de JSON nem recompilar nada.
+        //    (O identificador é o mesmo desde a 1.20.9 de propósito.)
+        WKContentRuleListStore.default().lookupContentRuleList(
+            forIdentifier: identifier
         ) { list, _ in
-            if let list { compiled.append(list) }
-            compileNext(index + 1)
+            if let list {
+                compiled.append(list)
+                loadNext(index + 1)
+                return
+            }
+            compile(name: name, identifier: identifier, index: index)
+        }
+    }
+
+    private static func compile(name: String, identifier: String, index: Int) {
+        // 2) Sem cache (primeira instalação): ler o JSON fora da thread
+        //    principal e compilar de forma assíncrona, uma lista por vez.
+        DispatchQueue.global(qos: .utility).async {
+            let json = Bundle.main.path(forResource: name, ofType: "json")
+                .flatMap { try? String(contentsOfFile: $0, encoding: .utf8) }
+            DispatchQueue.main.async {
+                guard let json else { loadNext(index + 1); return }
+                WKContentRuleListStore.default().compileContentRuleList(
+                    forIdentifier: identifier, encodedContentRuleList: json
+                ) { list, _ in
+                    if let list { compiled.append(list) }
+                    loadNext(index + 1)
+                }
+            }
         }
     }
 }
@@ -386,7 +450,7 @@ enum HomePage {
     a{background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.35);border-radius:20px;box-shadow:inset 0 1px 0 rgba(255,255,255,.45),0 8px 24px rgba(0,0,0,.25);backdrop-filter:blur(8px);
     padding:16px 4px;text-align:center;color:#fff;text-decoration:none;font-size:13px}
     a b{display:block;font-size:22px;margin-bottom:6px}</style></head><body>
-    <h1>Muse Browser</h1><p>1.20.11 · rápido e sem anúncios</p><div class='grid'>
+    <h1>Muse Browser</h1><p>1.20.12 · rápido e sem anúncios</p><div class='grid'>
     <a href='https://www.google.com'><b>G</b>Google</a>
     <a href='https://www.youtube.com'><b>▶</b>YouTube</a>
     <a href='https://tudodbom.varejofacil.com'><b>V</b>Varejo Fácil</a>
@@ -494,7 +558,10 @@ struct BrowserView: View {
                         if let url = model.tabs[model.active].url {
                             ShareLink("Compartilhar página", item: url)
                         }
-                        Text("Muse Browser 1.20.11")
+                        if model.safeMode {
+                            Text("Modo seguro: bloqueador pausado nesta abertura")
+                        }
+                        Text("Muse Browser 1.20.12")
                     } label: {
                         Image(systemName: "ellipsis")
                     }
