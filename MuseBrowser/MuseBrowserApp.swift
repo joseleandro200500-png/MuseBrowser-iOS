@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 import WebKit
 
-// Muse Browser iOS 1.20.14 — SwiftUI + WKWebView (WebKit, regra da Apple:
+// Muse Browser iOS 1.20.15 — SwiftUI + WKWebView (WebKit, regra da Apple:
 // nenhum outro motor é permitido no iPhone; sem extensões do Chrome).
 //
 // 1.20.14 aplica a análise de código/layout da 1.20.13: erro de navegação
@@ -13,6 +13,14 @@ import WebKit
 // falso positivo ao ir para segundo plano, URL com acento, salvar fora da
 // thread principal, inset inferior, teclado/paisagem enxutos, progresso e
 // estado voltar/avançar via KVO e ações nas folhas de guias/listas.
+//
+// 1.20.15: sem mudança de comportamento. Rebuild limpo após o erro
+// AltServer.ServerError 2005 no AltStore — diagnóstico: IPA e
+// Info.plist da 1.20.14 íntegros e idênticos em estrutura aos da
+// 1.20.13 (só versão/binário mudam); o 2005 é o AltServer antigo
+// recebendo HTML da Apple no login do Apple ID e tentando ler como
+// plist ("data couldn't be read..."). Correção é atualizar o
+// AltServer no PC (ou instalar pelo iLoader, que já funcionou).
 
 @main
 struct MuseBrowserApp: App {
@@ -881,7 +889,7 @@ struct HomeView: View {
                 VStack(spacing: 8) {
                     Text("Muse Browser")
                         .font(.largeTitle).bold()
-                    Text("1.20.14 · rápido e sem anúncios")
+                    Text("1.20.15 · rápido e sem anúncios")
                         .font(.subheadline).opacity(0.75)
                     if incognito {
                         Label("Guia anônima", systemImage: "eye.slash.fill")
@@ -1264,7 +1272,7 @@ struct BrowserView: View {
             if model.safeMode {
                 Text("Modo seguro: bloqueador pausado nesta abertura")
             }
-            Text("Muse Browser 1.20.14")
+            Text("Muse Browser 1.20.15")
         } label: {
             Image(systemName: "ellipsis")
         }

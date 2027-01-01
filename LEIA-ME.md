@@ -1,4 +1,4 @@
-# Muse Browser para iOS — 1.20.14
+# Muse Browser para iOS — 1.20.15
 
 Projeto Swift/SwiftUI + WKWebView, bundle `br.com.muse.browser`.
 
@@ -77,6 +77,23 @@ App Store sem expiração.
    renovar pelo iLoader; limite da Apple de 3 apps sideloaded por vez
    (o próprio iLoader/AltStore conta). Conta Apple Developer paga
    (US$ 99/ano) vale 1 ano.
+
+## Novidades 1.20.15
+- Sem mudança de comportamento: rebuild limpo (versão 1.20.15/1215).
+- Motivo: instalação da 1.20.14 pelo AltStore falhou com
+  `AltServer.ServerError 2005` — "The data couldn't be read because
+  it isn't in the correct format". Diagnóstico conferido arquivo a
+  arquivo: o IPA da 1.20.14 está íntegro (zip válido, CRC ok) e o
+  `Info.plist`/estrutura são idênticos aos da 1.20.13, mudando só
+  versão e binário. O erro 2005 é do **AltServer no PC**: ele recebe
+  uma página HTML da Apple no login do Apple ID e tenta ler como
+  plist — acontece com AltServer desatualizado, não é defeito do IPA
+  (o erro de IPA inválido do AltServer seria o 2007).
+- Para instalar: **atualize o AltServer** no PC para a versão mais
+  nova de altstore.io, deixe o iPhone **fora do modo avião**, na
+  mesma rede Wi-Fi do PC (ou no cabo), e tente de novo. Se continuar,
+  instale pelo **iLoader**, que já funcionou neste aparelho
+  (Apple ID digitado só no iLoader).
 
 ## Novidades 1.20.14
 - Análise de código/layout da 1.20.13 aplicada por inteiro:
