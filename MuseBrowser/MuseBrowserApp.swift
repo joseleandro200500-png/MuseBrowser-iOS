@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 import WebKit
 
-// Muse Browser iOS 1.20.12 — SwiftUI + WKWebView (WebKit, regra da Apple:
+// Muse Browser iOS 1.20.13 — SwiftUI + WKWebView (WebKit, regra da Apple:
 // nenhum outro motor é permitido no iPhone; sem extensões do Chrome).
 
 @main
@@ -33,12 +33,158 @@ struct DownloadRecord: Identifiable, Codable {
     var failed: Bool = false
 }
 
+/// Barra inteligente: decide se o texto digitado é endereço ou pesquisa.
+///
+/// Endereço de rede local (IP, `localhost`, `*.local`, nome com porta)
+/// vira `http://` — roteador e aparelhos da rede não têm HTTPS, e forçar
+/// `https://10.0.0.1` fazia a navegação falhar em silêncio na tela
+/// inicial (bug relatado em vídeo na 1.20.12). O `Info.plist` libera
+/// esse HTTP só na rede local (`NSAllowsLocalNetworking`); site público
+/// continua exigindo HTTPS pelo ATS.
+enum AddressBar {
+    static func resolve(_ input: String) -> URL? {
+        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        let lower = text.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            if let url = URL(string: text), url.host != nil { return url }
+            return searchURL(text)
+        }
+        // Texto com espaço é pesquisa, nunca endereço.
+        if text.contains(where: { $0.isWhitespace }) { return searchURL(text) }
+        let bare = text.hasPrefix("//") ? String(text.dropFirst(2)) : text
+        guard let host = hostPart(of: bare), isPlausibleHost(host.name) else {
+            return searchURL(text)
+        }
+        let name = host.name.lowercased()
+        let hasPortOrPath = host.hasPort || bare.contains("/")
+        let isLocal = isIPv4(name) || host.isIPv6Literal
+            || name == "localhost"
+            || [".local", ".lan", ".home", ".internal", ".intranet",
+                ".localdomain"].contains(where: { name.hasSuffix($0) })
+            || (!name.contains(".") && hasPortOrPath)
+        if isLocal {
+            return URL(string: "http://" + normalized(bare, host: host))
+        }
+        if name.contains(".") {
+            return URL(string: "https://" + bare)
+        }
+        // Palavra única sem ponto/porta/caminho: pesquisa.
+        return searchURL(text)
+    }
+
+    /// O host é da rede local? (para a dica de erro de conexão)
+    static func isLocalHost(_ rawHost: String?) -> Bool {
+        guard let rawHost else { return false }
+        let name = rawHost.lowercased()
+        if name == "localhost" || name.hasSuffix(".local") { return true }
+        if name.contains(":") { return true } // IPv6 literal
+        guard isIPv4(name) else { return !name.contains(".") }
+        let parts = name.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4 else { return false }
+        return parts[0] == 10 || parts[0] == 127
+            || (parts[0] == 172 && (16...31).contains(parts[1]))
+            || (parts[0] == 192 && parts[1] == 168)
+            || (parts[0] == 169 && parts[1] == 254)
+            || (parts[0] == 100 && (64...127).contains(parts[1]))
+    }
+
+    private static func searchURL(_ text: String) -> URL? {
+        let query = text.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? text
+        return URL(string: "https://www.google.com/search?q=\(query)")
+    }
+
+    private struct HostPart {
+        var name: String          // sem colchetes, sem porta, sem ponto final
+        var hasPort: Bool
+        var isIPv6Literal: Bool
+    }
+
+    /// Extrai o host de `host[:porta][/caminho]`, `[ipv6][:porta]` etc.
+    /// Retorna nil se a porta for inválida (aí vira pesquisa).
+    private static func hostPart(of bare: String) -> HostPart? {
+        var authority = bare
+        if let cut = bare.firstIndex(where: { "/?#".contains($0) }) {
+            authority = String(bare[..<cut])
+        }
+        if let at = authority.lastIndex(of: "@") {
+            authority = String(authority[authority.index(after: at)...])
+        }
+        if authority.hasPrefix("[") {
+            guard let close = authority.firstIndex(of: "]") else { return nil }
+            let inside = String(authority[authority.index(after: authority.startIndex)..<close])
+            let rest = String(authority[authority.index(after: close)...])
+            if rest.isEmpty {
+                return HostPart(name: inside, hasPort: false, isIPv6Literal: true)
+            }
+            guard rest.hasPrefix(":"), isValidPort(String(rest.dropFirst())) else { return nil }
+            return HostPart(name: inside, hasPort: true, isIPv6Literal: true)
+        }
+        var name = authority
+        var hasPort = false
+        if let colon = authority.lastIndex(of: ":") {
+            let port = String(authority[authority.index(after: colon)...])
+            guard isValidPort(port) else { return nil }
+            name = String(authority[..<colon])
+            hasPort = true
+        }
+        if name.hasSuffix(".") { name = String(name.dropLast()) }
+        guard !name.isEmpty else { return nil }
+        return HostPart(name: name, hasPort: hasPort, isIPv6Literal: false)
+    }
+
+    private static func isValidPort(_ port: String) -> Bool {
+        guard !port.isEmpty, port.allSatisfy({ $0.isNumber }),
+              let value = Int(port) else { return false }
+        return (1...65535).contains(value)
+    }
+
+    private static func isPlausibleHost(_ name: String) -> Bool {
+        if name.contains(":") { // IPv6 literal: hex, ':' e '.' (mapeado)
+            return name.allSatisfy { $0.isHexDigit || $0 == ":" || $0 == "." }
+        }
+        // IP malformado (ex.: 999.1.1.1) não é endereço: vira pesquisa.
+        let labels = name.split(separator: ".", omittingEmptySubsequences: false)
+        if labels.count == 4, labels.allSatisfy({ !$0.isEmpty && $0.allSatisfy { $0.isNumber } }) {
+            return isIPv4(name)
+        }
+        return name.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "." || $0 == "_" }
+            && !name.hasPrefix(".") && !name.hasPrefix("-")
+            && !name.contains("..")
+    }
+
+    private static func isIPv4(_ name: String) -> Bool {
+        let parts = name.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        return parts.allSatisfy { part in
+            !part.isEmpty && part.count <= 3
+                && part.allSatisfy { $0.isNumber }
+                && (Int(part).map { (0...255).contains($0) } ?? false)
+        }
+    }
+
+    /// IPv4 com zero à esquerda (010.0.0.1) é normalizado para decimal,
+    /// para o resolvedor não interpretar como octal.
+    private static func normalized(_ bare: String, host: HostPart) -> String {
+        guard isIPv4(host.name) else { return bare }
+        let clean = host.name.split(separator: ".")
+            .map { String(Int($0) ?? 0) }.joined(separator: ".")
+        guard clean != host.name, bare.lowercased().hasPrefix(host.name) else { return bare }
+        return clean + String(bare.dropFirst(host.name.count))
+    }
+}
+
 final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     /// Esquema externo real (tel:, mailto:...) aguardando confirmação do usuário.
     @Published var pendingExternal: URL?
     @Published var tabs: [Tab] = [Tab(url: nil)]
     @Published var active = 0
     @Published var address = ""
+    /// Erro da última navegação da guia ativa, em português claro.
+    /// Sem isto a falha era silenciosa: a tela inicial continuava
+    /// aberta e parecia que digitar o endereço não fazia nada.
+    @Published var navigationError: String?
+    private var lastAttempt: URL?
     @Published var incognito = false
     @Published var adblock = UserDefaults.standard.object(forKey: "adblock") as? Bool ?? true {
         didSet {
@@ -127,23 +273,20 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     }
 
     func navigate(_ input: String) {
-        let text = input.trimmingCharacters(in: .whitespaces)
-        guard !text.isEmpty else { return }
-        let lower = text.lowercased()
-        let url: URL?
-        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
-            url = URL(string: text)
-        } else if !text.contains(" ") && text.contains(".") {
-            let local = lower.hasPrefix("localhost")
-            url = URL(string: (local ? "http://" : "https://") + text)
-        } else {
-            let query = text.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? text
-            url = URL(string: "https://www.google.com/search?q=\(query)")
-        }
-        if let url, tabs.indices.contains(active) {
-            tabs[active].url = url
-            webView(for: tabs[active]).load(URLRequest(url: url))
-        }
+        guard let url = AddressBar.resolve(input), tabs.indices.contains(active) else { return }
+        navigationError = nil
+        lastAttempt = url
+        tabs[active].url = url
+        // Mostra na barra o endereço de verdade que está sendo aberto
+        // (ex.: 10.0.0.1 vira http://10.0.0.1), não o texto cru.
+        address = url.absoluteString
+        webView(for: tabs[active]).load(URLRequest(url: url))
+    }
+
+    func retryLastAttempt() {
+        guard let url = lastAttempt, tabs.indices.contains(active) else { return }
+        navigationError = nil
+        webView(for: tabs[active]).load(URLRequest(url: url))
     }
 
     func newTab(url: URL? = nil) {
@@ -184,7 +327,10 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         if let index {
             tabs[index].url = url
             tabs[index].title = webView.title ?? url.host ?? "Página"
-            if index == active { address = url.absoluteString }
+            if index == active {
+                address = url.absoluteString
+                navigationError = nil
+            }
         }
         if let index, !tabs[index].isIncognito {
             history.removeAll { $0.url == url.absoluteString }
@@ -193,6 +339,61 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
             history = Array(history.prefix(200))
             save(history, "history")
         }
+    }
+
+    // Falha de navegação vira aviso visível com o motivo — nunca mais
+    // ficar na tela inicial em silêncio achando que não aconteceu nada.
+    func webView(_ webView: WKWebView,
+                 didFailProvisionalNavigation navigation: WKNavigation!,
+                 withError error: Error) {
+        handleFailure(webView, error)
+    }
+
+    func webView(_ webView: WKWebView,
+                 didFail navigation: WKNavigation!,
+                 withError error: Error) {
+        handleFailure(webView, error)
+    }
+
+    private func handleFailure(_ webView: WKWebView, _ error: Error) {
+        let nsError = error as NSError
+        // Cancelado (troca de página/download) e "frame load interrupted"
+        // (download ou política nossa) não são erro para o usuário.
+        if nsError.code == NSURLErrorCancelled { return }
+        if nsError.domain == "WebKitErrorDomain" && nsError.code == 102 { return }
+        // Só avisa da guia que está na tela; guia de fundo não interrompe.
+        guard tabs.indices.contains(active),
+              webViews[tabs[active].id] === webView else { return }
+        let failedURL = (nsError.userInfo[NSURLErrorFailingURLErrorKey] as? URL) ?? lastAttempt
+        let host = failedURL?.host ?? "o endereço"
+        let reason: String
+        switch nsError.code {
+        case NSURLErrorTimedOut:
+            reason = "\(host) demorou demais para responder."
+        case NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed:
+            reason = "Não encontrei \(host). Confira se o endereço está certo."
+        case NSURLErrorCannotConnectToHost:
+            reason = "\(host) recusou a conexão ou não respondeu."
+        case NSURLErrorNetworkConnectionLost:
+            reason = "A conexão caiu no meio do caminho."
+        case NSURLErrorNotConnectedToInternet:
+            reason = "Sem internet no momento."
+        case NSURLErrorAppTransportSecurityRequiresSecureConnection:
+            reason = "\(host) só aceita HTTP, e o iOS bloqueou a conexão sem criptografia fora da rede local."
+        case NSURLErrorSecureConnectionFailed, NSURLErrorServerCertificateHasBadDate,
+             NSURLErrorServerCertificateUntrusted, NSURLErrorServerCertificateHasUnknownRoot,
+             NSURLErrorServerCertificateNotYetValid, NSURLErrorClientCertificateRejected,
+             NSURLErrorClientCertificateRequired:
+            reason = "O certificado de segurança de \(host) não foi aceito (comum em roteador com HTTPS próprio)."
+        default:
+            reason = "Não foi possível abrir \(host): \(error.localizedDescription)"
+        }
+        var message = reason
+        if AddressBar.isLocalHost(failedURL?.host) {
+            message += " Confira se o iPhone está no mesmo Wi-Fi do aparelho e se a permissão de Rede Local está ligada em Ajustes → Muse Browser."
+        }
+        navigationError = message
+        if let failedURL { address = failedURL.absoluteString }
     }
 
     func webView(_ webView: WKWebView,
@@ -453,7 +654,7 @@ enum HomePage {
     a{background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.35);border-radius:20px;box-shadow:inset 0 1px 0 rgba(255,255,255,.45),0 8px 24px rgba(0,0,0,.25);backdrop-filter:blur(8px);
     padding:16px 4px;text-align:center;color:#fff;text-decoration:none;font-size:13px}
     a b{display:block;font-size:22px;margin-bottom:6px}</style></head><body>
-    <h1>Muse Browser</h1><p>1.20.12 · rápido e sem anúncios</p><div class='grid'>
+    <h1>Muse Browser</h1><p>1.20.13 · rápido e sem anúncios</p><div class='grid'>
     <a href='https://www.google.com'><b>G</b>Google</a>
     <a href='https://www.youtube.com'><b>▶</b>YouTube</a>
     <a href='https://tudodbom.varejofacil.com'><b>V</b>Varejo Fácil</a>
@@ -485,6 +686,34 @@ struct BrowserView: View {
             WebViewRepresentable(webView: model.webView(for: model.tabs[model.active]))
                 .id(model.tabs[model.active].id)
                 .ignoresSafeArea(edges: .bottom)
+
+            // Aviso de erro de navegação (topo), com tentar de novo.
+            if let message = model.navigationError {
+                VStack {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundColor(.yellow)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Não foi possível abrir").bold()
+                            Text(message).font(.subheadline)
+                            Button("Tentar de novo") { model.retryLastAttempt() }
+                                .font(.subheadline).bold()
+                        }
+                        Spacer()
+                        Button { model.navigationError = nil } label: {
+                            Image(systemName: "xmark.circle.fill")
+                        }
+                    }
+                    .padding(14)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
+                    .overlay(RoundedRectangle(cornerRadius: 18)
+                        .stroke(Color.white.opacity(0.35), lineWidth: 0.5))
+                    .shadow(color: .black.opacity(0.25), radius: 12, y: 4)
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+            }
 
             // Barra inferior flutuante de vidro (layout original inspirado
             // no padrão de navegadores móveis; sem marca/código de terceiros).
@@ -564,7 +793,7 @@ struct BrowserView: View {
                         if model.safeMode {
                             Text("Modo seguro: bloqueador pausado nesta abertura")
                         }
-                        Text("Muse Browser 1.20.12")
+                        Text("Muse Browser 1.20.13")
                     } label: {
                         Image(systemName: "ellipsis")
                     }
