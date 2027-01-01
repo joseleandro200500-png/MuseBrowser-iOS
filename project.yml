@@ -7,16 +7,35 @@ targets:
     platform: iOS
     deploymentTarget: "16.0"
     sources: [MuseBrowser]
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Muse Browser
+        CFBundleName: $(PRODUCT_NAME)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSRequiresIPhoneOS: true
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: true
+          UISceneConfigurations: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UIRequiredDeviceCapabilities: [arm64]
+        # HTTP sem criptografia liberado SÓ na rede local (roteador
+        # 10.0.0.1, 192.168.x.x, *.local): sem isto o ATS bloqueia o
+        # painel do roteador. Site público continua exigindo HTTPS.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        NSLocalNetworkUsageDescription: "Abrir aparelhos da sua rede local, como o roteador, quando você digita o endereço deles na barra."
+        NSCameraUsageDescription: "Um site pediu acesso à câmera."
+        NSMicrophoneUsageDescription: "Um site pediu acesso ao microfone."
+        NSLocationWhenInUseUsageDescription: "Um site pediu sua localização."
+        NSPhotoLibraryUsageDescription: "Escolher uma foto para enviar a um site."
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: br.com.muse.browser
-        MARKETING_VERSION: "1.20.12"
-        CURRENT_PROJECT_VERSION: "1212"
-        INFOPLIST_KEY_UILaunchStoryboardName: ""
-        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: true
-        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
-        GENERATE_INFOPLIST_FILE: true
-        INFOPLIST_KEY_NSCameraUsageDescription: "Um site pediu acesso à câmera."
-        INFOPLIST_KEY_NSMicrophoneUsageDescription: "Um site pediu acesso ao microfone."
-        INFOPLIST_KEY_NSLocationWhenInUseUsageDescription: "Um site pediu sua localização."
-        INFOPLIST_KEY_NSPhotoLibraryUsageDescription: "Escolher uma foto para enviar a um site."
+        MARKETING_VERSION: "1.20.13"
+        CURRENT_PROJECT_VERSION: "1213"
