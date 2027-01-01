@@ -1,4 +1,4 @@
-# Muse Browser para iOS — 1.20.12
+# Muse Browser para iOS — 1.20.13
 
 Projeto Swift/SwiftUI + WKWebView, bundle `br.com.muse.browser`.
 
@@ -77,6 +77,21 @@ App Store sem expiração.
    renovar pelo iLoader; limite da Apple de 3 apps sideloaded por vez
    (o próprio iLoader/AltStore conta). Conta Apple Developer paga
    (US$ 99/ano) vale 1 ano.
+
+## Novidades 1.20.13
+- Barra inteligente corrige endereço de rede local: digitar
+  `10.0.0.1` (ou `192.168.x.x`, `localhost`, `*.local`, nome com
+  porta) agora abre `http://10.0.0.1`. Antes virava `https://` e a
+  navegação falhava em silêncio, ficando na tela inicial.
+- `Info.plist` com `NSAllowsLocalNetworking` (HTTP liberado só na
+  rede local; site público continua exigindo HTTPS pelo ATS) e
+  descrição de permissão de Rede Local — o iOS pode pedir essa
+  permissão na primeira abertura de um endereço local; se negar,
+  reative em Ajustes → Muse Browser → Rede Local.
+- Falha de navegação mostra aviso visível com o motivo em português
+  (sem resposta, endereço não encontrado, certificado recusado…)
+  e botão "Tentar de novo", em vez de ficar na tela inicial calado.
+  A barra passa a mostrar o endereço de verdade que está abrindo.
 
 ## Novidades 1.20.12 (estável)
 - Abertura reforçada (relato de abrir e fechar sozinho): o bloqueador
