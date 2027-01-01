@@ -2,8 +2,17 @@ import SwiftUI
 import UIKit
 import WebKit
 
-// Muse Browser iOS 1.20.13 — SwiftUI + WKWebView (WebKit, regra da Apple:
+// Muse Browser iOS 1.20.14 — SwiftUI + WKWebView (WebKit, regra da Apple:
 // nenhum outro motor é permitido no iPhone; sem extensões do Chrome).
+//
+// 1.20.14 aplica a análise de código/layout da 1.20.13: erro de navegação
+// por guia, fechar guia sem herdar URL/erro, acesso seguro à guia ativa,
+// POST sem reload programático, corrida do bloqueador corrigida, tela
+// inicial nativa em SwiftUI (sem `https://inicio.muse/` no histórico),
+// reload só na guia ativa ao ligar/desligar o bloqueador, modo seguro sem
+// falso positivo ao ir para segundo plano, URL com acento, salvar fora da
+// thread principal, inset inferior, teclado/paisagem enxutos, progresso e
+// estado voltar/avançar via KVO e ações nas folhas de guias/listas.
 
 @main
 struct MuseBrowserApp: App {
@@ -17,6 +26,11 @@ struct Tab: Identifiable {
     var url: URL?
     var title: String = "Nova guia"
     var isIncognito: Bool = false
+    /// Erro de navegação DESTA guia (antes era global e vazava para a
+    /// guia seguinte ao trocar/fechar guia).
+    var navigationError: String?
+    /// Último endereço tentado nesta guia, para "Tentar de novo".
+    var lastAttempt: URL?
 }
 
 struct SavedPage: Identifiable, Codable {
@@ -47,7 +61,7 @@ enum AddressBar {
         guard !text.isEmpty else { return nil }
         let lower = text.lowercased()
         if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
-            if let url = URL(string: text), url.host != nil { return url }
+            if let url = makeURL(text), url.host != nil { return url }
             return searchURL(text)
         }
         // Texto com espaço é pesquisa, nunca endereço.
@@ -64,13 +78,23 @@ enum AddressBar {
                 ".localdomain"].contains(where: { name.hasSuffix($0) })
             || (!name.contains(".") && hasPortOrPath)
         if isLocal {
-            return URL(string: "http://" + normalized(bare, host: host))
+            return makeURL("http://" + normalized(bare, host: host)) ?? searchURL(text)
         }
         if name.contains(".") {
-            return URL(string: "https://" + bare)
+            return makeURL("https://" + bare) ?? searchURL(text)
         }
         // Palavra única sem ponto/porta/caminho: pesquisa.
         return searchURL(text)
+    }
+
+    /// `URL(string:)` retorna nil com acento/caractere especial
+    /// (ex.: `ação.com.br`): tenta percent-encoded antes de desistir,
+    /// para nunca falhar em silêncio sem navegar nem pesquisar.
+    private static func makeURL(_ string: String) -> URL? {
+        if let url = URL(string: string) { return url }
+        guard let encoded = string.addingPercentEncoding(
+            withAllowedCharacters: .urlFragmentAllowed) else { return nil }
+        return URL(string: encoded)
     }
 
     /// O host é da rede local? (para a dica de erro de conexão)
@@ -180,16 +204,17 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     @Published var tabs: [Tab] = [Tab(url: nil)]
     @Published var active = 0
     @Published var address = ""
-    /// Erro da última navegação da guia ativa, em português claro.
-    /// Sem isto a falha era silenciosa: a tela inicial continuava
-    /// aberta e parecia que digitar o endereço não fazia nada.
-    @Published var navigationError: String?
-    private var lastAttempt: URL?
     @Published var incognito = false
     @Published var adblock = UserDefaults.standard.object(forKey: "adblock") as? Bool ?? true {
         didSet {
             UserDefaults.standard.set(adblock, forKey: "adblock")
+            // Aplica/remove as listas em todas as guias, mas recarrega só
+            // a guia ativa com página real: recarregar todas desperdiçava
+            // rede/memória e tentava recarregar a tela inicial.
             for web in webViews.values { Adblock.setEnabled(adblock, on: web) }
+            if let tab = activeTab, tab.url != nil {
+                webViews[tab.id]?.reload()
+            }
         }
     }
     @Published var favorites: [SavedPage] = BrowserModel.load("favorites")
@@ -200,10 +225,29 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     /// quebrar um possível ciclo de crash na compilação das listas.
     /// Ligar/desligar o bloqueador no menu volta a aplicar na hora.
     @Published private(set) var safeMode = false
+    // Estado de navegação da guia ativa (KVO no WKWebView), para
+    // progresso, parar/recarregar e voltar/avançar desabilitados.
+    @Published private(set) var canGoBack = false
+    @Published private(set) var canGoForward = false
+    @Published private(set) var isLoading = false
+    @Published private(set) var progress: Double = 0
+    @Published private(set) var currentURLString: String?
     var webViews: [UUID: WKWebView] = [:]
+    private var observations: [NSKeyValueObservation] = []
     private var downloadIDs: [ObjectIdentifier: UUID] = [:]
     private var downloadIncognito: [ObjectIdentifier: Bool] = [:]
     private var lastExternalAt = Date.distantPast
+    /// Fila serial de gravação: salvar fora da thread principal, sempre
+    /// na ordem (uma gravação antiga nunca sobrescreve uma nova, e a
+    /// limpeza de dados enfileirada depois vence gravações anteriores).
+    private static let saveQueue = DispatchQueue(
+        label: "br.com.muse.browser.save", qos: .utility)
+
+    /// Guia ativa com guarda de índice: nenhuma view acessa
+    /// `tabs[active]` direto (dessincronização rápida = crash).
+    var activeTab: Tab? {
+        tabs.indices.contains(active) ? tabs[active] : tabs.first
+    }
 
     override init() {
         super.init()
@@ -211,9 +255,16 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         safeMode = defaults.bool(forKey: "muse.launchIncomplete")
         defaults.set(true, forKey: "muse.launchIncomplete")
         // Sobreviveu aos primeiros segundos: abertura considerada boa.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
-            defaults.set(false, forKey: "muse.launchIncomplete")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+            self?.markLaunchStable()
         }
+    }
+
+    /// Abertura estável: chamado após 8 s OU ao ir para segundo plano
+    /// normalmente — fechar rápido de propósito não pausa mais o
+    /// bloqueador na próxima abertura (falso positivo do modo seguro).
+    func markLaunchStable() {
+        UserDefaults.standard.set(false, forKey: "muse.launchIncomplete")
     }
 
     private static func storeURL(_ key: String) -> URL? {
@@ -231,18 +282,34 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         return value
     }
     private func save<T: Encodable>(_ value: [T], _ key: String) {
-        guard let data = try? JSONEncoder().encode(value), let file = Self.storeURL(key) else { return }
-        try? data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        UserDefaults.standard.removeObject(forKey: key)
+        // Codificar e gravar fora da thread principal (sem micro-engasgo
+        // ao navegar); a fila serial mantém a ordem das gravações.
+        Self.saveQueue.async {
+            guard let data = try? JSONEncoder().encode(value),
+                  let file = Self.storeURL(key) else { return }
+            try? data.write(to: file,
+                            options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            UserDefaults.standard.removeObject(forKey: key)
+        }
     }
     func clearBrowsingData() {
         WKWebsiteDataStore.default().removeData(
             ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) {}
         history = []; downloads = []
-        save(history, "history"); save(downloads, "downloads")
-        for key in ["history", "downloads"] {
-            if let file = Self.storeURL(key) { try? FileManager.default.removeItem(at: file) }
-            UserDefaults.standard.removeObject(forKey: key)
+        pendingExternal = nil
+        for index in tabs.indices {
+            tabs[index].navigationError = nil
+            tabs[index].lastAttempt = nil
+        }
+        // Remoção na mesma fila serial: gravações anteriores rodam antes
+        // e não ressuscitam histórico/downloads depois da limpeza.
+        Self.saveQueue.async {
+            for key in ["history", "downloads"] {
+                if let file = Self.storeURL(key) {
+                    try? FileManager.default.removeItem(at: file)
+                }
+                UserDefaults.standard.removeObject(forKey: key)
+            }
         }
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
@@ -263,59 +330,158 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         web.navigationDelegate = self
         web.uiDelegate = self
         if adblock && !safeMode { Adblock.apply(to: web) }
+        // Guia sem URL mostra a tela inicial NATIVA (SwiftUI); o WebView
+        // fica em branco atrás. Antes carregava HTML com baseURL
+        // https://inicio.muse/, que sujava barra e histórico e quebrava
+        // o Voltar tentando abrir esse host inexistente na rede.
         if let url = tab.url {
             web.load(URLRequest(url: url))
-        } else {
-            web.loadHTMLString(HomePage.html, baseURL: URL(string: "https://inicio.muse/"))
         }
         webViews[tab.id] = web
+        if tab.id == activeTab?.id { bindNavigationState() }
         return web
+    }
+
+    /// Observa progresso/voltar/avançar/carregando/URL da guia ativa.
+    func bindNavigationState() {
+        observations = []
+        canGoBack = false; canGoForward = false
+        isLoading = false; progress = 0; currentURLString = nil
+        guard let tab = activeTab, let web = webViews[tab.id] else { return }
+        updateNavigationState(from: web)
+        observations = [
+            web.observe(\.canGoBack, options: [.new]) { [weak self] web, _ in
+                DispatchQueue.main.async { self?.updateNavigationState(from: web) }
+            },
+            web.observe(\.canGoForward, options: [.new]) { [weak self] web, _ in
+                DispatchQueue.main.async { self?.updateNavigationState(from: web) }
+            },
+            web.observe(\.isLoading, options: [.new]) { [weak self] web, _ in
+                DispatchQueue.main.async { self?.updateNavigationState(from: web) }
+            },
+            web.observe(\.estimatedProgress, options: [.new]) { [weak self] web, _ in
+                DispatchQueue.main.async { self?.updateNavigationState(from: web) }
+            },
+            web.observe(\.url, options: [.new]) { [weak self] web, _ in
+                DispatchQueue.main.async { self?.updateNavigationState(from: web) }
+            },
+        ]
+    }
+
+    private func updateNavigationState(from web: WKWebView) {
+        // Só a guia ativa manda no estado da barra; guia de fundo, não.
+        guard let tab = activeTab, webViews[tab.id] === web else { return }
+        canGoBack = web.canGoBack
+        canGoForward = web.canGoForward
+        isLoading = web.isLoading
+        progress = web.estimatedProgress
+        if let url = web.url, url.scheme == "http" || url.scheme == "https",
+           url.host != "inicio.muse" {
+            currentURLString = url.absoluteString
+        }
     }
 
     func navigate(_ input: String) {
         guard let url = AddressBar.resolve(input), tabs.indices.contains(active) else { return }
-        navigationError = nil
-        lastAttempt = url
+        tabs[active].navigationError = nil
+        tabs[active].lastAttempt = url
         tabs[active].url = url
         // Mostra na barra o endereço de verdade que está sendo aberto
         // (ex.: 10.0.0.1 vira http://10.0.0.1), não o texto cru.
         address = url.absoluteString
         webView(for: tabs[active]).load(URLRequest(url: url))
+        bindNavigationState()
     }
 
     func retryLastAttempt() {
-        guard let url = lastAttempt, tabs.indices.contains(active) else { return }
-        navigationError = nil
+        guard tabs.indices.contains(active),
+              let url = tabs[active].lastAttempt else { return }
+        tabs[active].navigationError = nil
         webView(for: tabs[active]).load(URLRequest(url: url))
+    }
+
+    func dismissNavigationError() {
+        guard tabs.indices.contains(active) else { return }
+        tabs[active].navigationError = nil
     }
 
     func newTab(url: URL? = nil) {
         tabs.append(Tab(url: url, isIncognito: incognito))
         active = tabs.count - 1
         address = url?.absoluteString ?? ""
+        bindNavigationState()
     }
 
-    func closeTab() {
-        guard tabs.indices.contains(active) else { return }
-        webViews[tabs[active].id] = nil
-        tabs.remove(at: active)
+    /// Troca de guia sempre por aqui: barra mostra o endereço da guia
+    /// nova e o erro (por guia) acompanha a guia certa.
+    func selectTab(_ index: Int) {
+        guard tabs.indices.contains(index) else { return }
+        active = index
+        address = tabs[index].url?.absoluteString ?? ""
+        bindNavigationState()
+    }
+
+    func closeTab() { closeTab(at: active) }
+
+    func closeTab(at index: Int) {
+        guard tabs.indices.contains(index) else { return }
+        let wasActive = index == active
+        webViews[tabs[index].id] = nil
+        tabs.remove(at: index)
         if tabs.isEmpty { tabs = [Tab(url: nil, isIncognito: incognito)] }
+        if index < active { active -= 1 }
         active = min(active, tabs.count - 1)
+        if wasActive {
+            // Não herdar URL/erro da guia fechada sobre a seguinte.
+            address = tabs[active].url?.absoluteString ?? ""
+        }
+        bindNavigationState()
     }
 
     func addFavorite() {
-        guard tabs.indices.contains(active), let url = tabs[active].url else { return }
-        let page = SavedPage(title: tabs[active].title, url: url.absoluteString)
+        guard let tab = activeTab, let url = tab.url else { return }
+        let page = SavedPage(title: tab.title, url: url.absoluteString)
         if !favorites.contains(where: { $0.url == page.url }) {
             favorites.append(page)
             save(favorites, "favorites")
         }
     }
 
+    func deleteFavorite(id: UUID) {
+        favorites.removeAll { $0.id == id }
+        save(favorites, "favorites")
+    }
+
+    func deleteHistory(id: UUID) {
+        history.removeAll { $0.id == id }
+        save(history, "history")
+    }
+
+    func downloadFileURL(_ record: DownloadRecord) -> URL? {
+        guard record.done, !record.failed else { return nil }
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let file = documents.appendingPathComponent("Downloads", isDirectory: true)
+            .appendingPathComponent(Self.safeFilename(record.name))
+        return FileManager.default.fileExists(atPath: file.path) ? file : nil
+    }
+
+    func deleteDownload(id: UUID) {
+        if let record = downloads.first(where: { $0.id == id }),
+           let file = downloadFileURL(record) {
+            try? FileManager.default.removeItem(at: file)
+        }
+        downloads.removeAll { $0.id == id }
+        save(downloads, "downloads")
+    }
+
     // MARK: WKNavigationDelegate
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard let url = webView.url else { return }
         let index = tabs.firstIndex(where: { webViews[$0.id] === webView })
+        // Defesa: host da antiga tela inicial em HTML nunca entra na
+        // barra, na guia nem no histórico.
+        if url.host == "inicio.muse" { return }
         if url.scheme != "http" && url.scheme != "https" {
             // Nunca manter URL https anterior sobre data:/about:/blob: (spoofing).
             if let index {
@@ -327,9 +493,9 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         if let index {
             tabs[index].url = url
             tabs[index].title = webView.title ?? url.host ?? "Página"
+            tabs[index].navigationError = nil
             if index == active {
                 address = url.absoluteString
-                navigationError = nil
             }
         }
         if let index, !tabs[index].isIncognito {
@@ -361,10 +527,12 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         // (download ou política nossa) não são erro para o usuário.
         if nsError.code == NSURLErrorCancelled { return }
         if nsError.domain == "WebKitErrorDomain" && nsError.code == 102 { return }
-        // Só avisa da guia que está na tela; guia de fundo não interrompe.
-        guard tabs.indices.contains(active),
-              webViews[tabs[active].id] === webView else { return }
-        let failedURL = (nsError.userInfo[NSURLErrorFailingURLErrorKey] as? URL) ?? lastAttempt
+        // Erro fica guardado NA guia que falhou: guia de fundo não
+        // interrompe a tela, e ao trocar para ela o aviso dela aparece.
+        guard let index = tabs.firstIndex(where: { webViews[$0.id] === webView })
+        else { return }
+        let failedURL = (nsError.userInfo[NSURLErrorFailingURLErrorKey] as? URL)
+            ?? tabs[index].lastAttempt
         let host = failedURL?.host ?? "o endereço"
         let reason: String
         switch nsError.code {
@@ -392,8 +560,11 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         if AddressBar.isLocalHost(failedURL?.host) {
             message += " Confira se o iPhone está no mesmo Wi-Fi do aparelho e se a permissão de Rede Local está ligada em Ajustes → Muse Browser."
         }
-        navigationError = message
-        if let failedURL { address = failedURL.absoluteString }
+        tabs[index].navigationError = message
+        if let failedURL {
+            tabs[index].lastAttempt = failedURL
+            if index == active { address = failedURL.absoluteString }
+        }
     }
 
     func webView(_ webView: WKWebView,
@@ -405,16 +576,20 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
             return
         }
         if scheme == "http" || scheme == "https" {
+            let method = navigationAction.request.httpMethod?.uppercased() ?? "GET"
             if navigationAction.shouldPerformDownload {
                 decisionHandler(.download)
-            } else if (navigationAction.targetFrame?.isMainFrame ?? true)
+            } else if (method == "GET" || method == "HEAD")
+                        && (navigationAction.targetFrame?.isMainFrame ?? true)
                         && (navigationAction.navigationType == .linkActivated
                             || navigationAction.targetFrame == nil) {
-                // Toque em link http/https (atalhos da tela inicial incluídos):
-                // cancelar e carregar programaticamente na MESMA guia. Um toque
-                // direto deixaria o iOS tratar como universal link e abrir o
+                // Toque em link http/https: cancelar e carregar
+                // programaticamente na MESMA guia. Um toque direto
+                // deixaria o iOS tratar como universal link e abrir o
                 // app externo (Google, YouTube, Instagram...); o load
-                // programático não dispara universal link e fica no navegador.
+                // programático não dispara universal link e fica no
+                // navegador. Só GET/HEAD: POST (login, checkout,
+                // formulário) segue normal, sem perder o corpo.
                 decisionHandler(.cancel)
                 webView.load(navigationAction.request)
             } else {
@@ -559,8 +734,20 @@ enum Adblock {
                                 "adblock-hosts-3", "adblock-hosts-4",
                                 "adblock-hosts-5", "adblock-hosts-6",
                                 "adblock-paths", "adblock-cosmetic"]
+    /// Versão das regras no identificador do cache do WebKit. SUBIR este
+    /// texto sempre que os JSONs das listas mudarem, senão o WebKit
+    /// continua usando o cache antigo. Na 1.20.14 as listas são as
+    /// mesmas da 1.20.9–1.20.13, então o valor fica igual de propósito
+    /// (sem recompilar ~41 MB na primeira abertura da atualização).
+    private static let rulesVersion = "1.20.9"
     private static var compiled: [WKContentRuleList] = []
     private static var compiling = false
+    private static var loadedAll = false
+    private static var nextIndex = 0
+    /// Desligar durante a compilação não pode ser desfeito quando a
+    /// compilação termina: toda etapa confere esta flag na thread
+    /// principal antes de anexar qualquer lista.
+    private static var enabled = true
     private static var waiting: [WeakWebView] = []
     private static let applied = NSMapTable<WKWebView, NSNumber>.weakToStrongObjects()
 
@@ -570,58 +757,76 @@ enum Adblock {
     }
 
     static func apply(to web: WKWebView) {
+        guard enabled else { return }
         // Nada pesado na abertura: se as listas já estão compiladas nesta
         // sessão, só anexa. A primeira compilação é assíncrona (abaixo),
         // nunca bloqueia a primeira tela.
-        if !compiled.isEmpty {
+        if loadedAll {
             attach(compiled, to: web)
             return
         }
         waiting.append(WeakWebView(web))
         guard !compiling else { return }
         compiling = true
-        loadNext(0)
+        loadNext(nextIndex)
     }
 
-    static func setEnabled(_ enabled: Bool, on web: WKWebView) {
-        if enabled {
+    /// Liga/desliga as listas nesta guia. Quem recarrega é o modelo, e
+    /// só a guia ativa com página real (não todas as guias de uma vez).
+    static func setEnabled(_ newEnabled: Bool, on web: WKWebView) {
+        enabled = newEnabled
+        if newEnabled {
             apply(to: web)
-            web.reload()
         } else {
+            waiting = []
             applied.removeObject(forKey: web)
             web.configuration.userContentController.removeAllContentRuleLists()
-            web.reload()
         }
     }
 
     private static func attach(_ lists: [WKContentRuleList], to web: WKWebView) {
+        guard enabled else { return }
         // Anexar a mesma lista duas vezes é desnecessário; controla por guia.
         guard applied.object(forKey: web) == nil else { return }
         applied.setObject(NSNumber(value: true), forKey: web)
         for list in lists { web.configuration.userContentController.add(list) }
     }
 
+    private static func stopIfDisabled() -> Bool {
+        guard !enabled else { return false }
+        compiling = false
+        waiting = []
+        return true
+    }
+
     private static func loadNext(_ index: Int) {
+        if stopIfDisabled() { return }
+        nextIndex = index
         guard index < files.count else {
+            loadedAll = true
             compiling = false
             let webs = waiting.compactMap(\.web); waiting = []
             for web in webs { attach(compiled, to: web) }
             return
         }
         let name = files[index]
-        let identifier = "muse-\(name)-1.20.9"
+        let identifier = "muse-\(name)-\(rulesVersion)"
         // 1) Cache do WebKit: listas compiladas em aberturas anteriores
         //    voltam sem reler os ~41 MB de JSON nem recompilar nada.
-        //    (O identificador é o mesmo desde a 1.20.9 de propósito.)
         WKContentRuleListStore.default().lookUpContentRuleList(
             forIdentifier: identifier
         ) { list, _ in
-            if let list {
-                compiled.append(list)
-                loadNext(index + 1)
-                return
+            // Callback sempre na thread principal: compiled/compiling/
+            // waiting só são mexidos aqui.
+            DispatchQueue.main.async {
+                if stopIfDisabled() { return }
+                if let list {
+                    compiled.append(list)
+                    loadNext(index + 1)
+                    return
+                }
+                compile(name: name, identifier: identifier, index: index)
             }
-            compile(name: name, identifier: identifier, index: index)
         }
     }
 
@@ -632,63 +837,150 @@ enum Adblock {
             let json = Bundle.main.path(forResource: name, ofType: "json")
                 .flatMap { try? String(contentsOfFile: $0, encoding: .utf8) }
             DispatchQueue.main.async {
+                if stopIfDisabled() { return }
                 guard let json else { loadNext(index + 1); return }
                 WKContentRuleListStore.default().compileContentRuleList(
                     forIdentifier: identifier, encodedContentRuleList: json
                 ) { list, _ in
-                    if let list { compiled.append(list) }
-                    loadNext(index + 1)
+                    DispatchQueue.main.async {
+                        if stopIfDisabled() { return }
+                        if let list { compiled.append(list) }
+                        loadNext(index + 1)
+                    }
                 }
             }
         }
     }
 }
 
-enum HomePage {
-    static let html = """
-    <!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>
-    <style>body{margin:0;font-family:-apple-system;background:linear-gradient(160deg,#1b1035,#0d2b3a);
-    color:#fff;min-height:100vh;display:flex;flex-direction:column;align-items:center;padding:48px 20px;box-sizing:border-box}
-    h1{font-size:34px;margin:0 0 4px}p{opacity:.75;margin:0 0 28px}
-    .grid{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;width:100%;max-width:480px}
-    a{background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.35);border-radius:20px;box-shadow:inset 0 1px 0 rgba(255,255,255,.45),0 8px 24px rgba(0,0,0,.25);backdrop-filter:blur(8px);
-    padding:16px 4px;text-align:center;color:#fff;text-decoration:none;font-size:13px}
-    a b{display:block;font-size:22px;margin-bottom:6px}</style></head><body>
-    <h1>Muse Browser</h1><p>1.20.13 · rápido e sem anúncios</p><div class='grid'>
-    <a href='https://www.google.com'><b>G</b>Google</a>
-    <a href='https://www.youtube.com'><b>▶</b>YouTube</a>
-    <a href='https://tudodbom.varejofacil.com'><b>V</b>Varejo Fácil</a>
-    <a href='https://web.whatsapp.com'><b>W</b>WhatsApp</a>
-    <a href='https://www.instagram.com'><b>I</b>Instagram</a>
-    <a href='https://github.com'><b>GH</b>GitHub</a>
-    <a href='https://www.amazon.com.br'><b>a</b>Amazon</a>
-    <a href='https://shopee.com.br'><b>S</b>Shopee</a>
-    </div></body></html>
-    """
+/// Tela inicial nativa em SwiftUI (antes era HTML num WKWebView com
+/// baseURL https://inicio.muse/, que sujava barra/histórico). Vidro
+/// translúcido real, abertura instantânea, sem flash do WebKit.
+struct HomeView: View {
+    let incognito: Bool
+    let open: (String) -> Void
+
+    private let shortcuts: [(label: String, mark: String, url: String)] = [
+        ("Google", "G", "https://www.google.com"),
+        ("YouTube", "▶", "https://www.youtube.com"),
+        ("Varejo Fácil", "V", "https://tudodbom.varejofacil.com"),
+        ("WhatsApp", "W", "https://web.whatsapp.com"),
+        ("Instagram", "I", "https://www.instagram.com"),
+        ("GitHub", "GH", "https://github.com"),
+        ("Amazon", "a", "https://www.amazon.com.br"),
+        ("Shopee", "S", "https://shopee.com.br"),
+    ]
+
+    var body: some View {
+        ZStack {
+            LinearGradient(colors: [Color(red: 0.11, green: 0.06, blue: 0.21),
+                                    Color(red: 0.05, green: 0.17, blue: 0.23)],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+                .ignoresSafeArea()
+            ScrollView {
+                VStack(spacing: 8) {
+                    Text("Muse Browser")
+                        .font(.largeTitle).bold()
+                    Text("1.20.14 · rápido e sem anúncios")
+                        .font(.subheadline).opacity(0.75)
+                    if incognito {
+                        Label("Guia anônima", systemImage: "eye.slash.fill")
+                            .font(.caption).bold()
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .background(Color.purple.opacity(0.45), in: Capsule())
+                            .padding(.top, 4)
+                    }
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()),
+                                        GridItem(.flexible()), GridItem(.flexible())],
+                              spacing: 14) {
+                        ForEach(shortcuts, id: \.label) { shortcut in
+                            Button { open(shortcut.url) } label: {
+                                VStack(spacing: 6) {
+                                    Text(shortcut.mark)
+                                        .font(.title2).bold()
+                                    Text(shortcut.label)
+                                        .font(.caption)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.8)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 16).padding(.horizontal, 4)
+                                .background(.ultraThinMaterial,
+                                            in: RoundedRectangle(cornerRadius: 20))
+                                .overlay(RoundedRectangle(cornerRadius: 20)
+                                    .stroke(Color.white.opacity(0.35), lineWidth: 0.5))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .frame(maxWidth: 560)
+                    .padding(.top, 20)
+                }
+                .foregroundColor(.white)
+                .padding(.horizontal, 20)
+                .padding(.top, 48)
+                // Espaço para a barra flutuante não cobrir os atalhos.
+                .padding(.bottom, 140)
+            }
+        }
+    }
 }
 
 struct WebViewRepresentable: UIViewRepresentable {
     let webView: WKWebView
-    func makeUIView(context: Context) -> WKWebView { webView }
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
+    /// Altura da barra flutuante: o rodapé do site (botões fixos, chat)
+    /// rola para cima dela em vez de ficar escondido atrás do vidro.
+    let bottomInset: CGFloat
+    func makeUIView(context: Context) -> WKWebView {
+        applyInset(webView)
+        return webView
+    }
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        applyInset(uiView)
+    }
+    private func applyInset(_ web: WKWebView) {
+        if web.scrollView.contentInset.bottom != bottomInset {
+            web.scrollView.contentInset.bottom = bottomInset
+        }
+        if web.scrollView.verticalScrollIndicatorInsets.bottom != bottomInset {
+            web.scrollView.verticalScrollIndicatorInsets.bottom = bottomInset
+        }
+    }
 }
 
 struct BrowserView: View {
     @StateObject private var model = BrowserModel()
     @State private var sheet: SheetKind?
-    enum SheetKind: Identifiable {
+    @FocusState private var addressFocused: Bool
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.scenePhase) private var scenePhase
+
+    enum SheetKind: String, Identifiable {
         case tabs, favorites, history, downloads
-        var id: Int { hashValue }
+        var id: String { rawValue }
     }
+
+    /// iPhone deitado: barra em uma linha só, sem comer a tela.
+    private var compact: Bool { verticalSizeClass == .compact }
+    private var bottomInset: CGFloat { compact ? 64 : 124 }
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            WebViewRepresentable(webView: model.webView(for: model.tabs[model.active]))
-                .id(model.tabs[model.active].id)
-                .ignoresSafeArea(edges: .bottom)
+            if let tab = model.activeTab {
+                if tab.url == nil {
+                    HomeView(incognito: tab.isIncognito) { model.navigate($0) }
+                        .id(tab.id)
+                } else {
+                    WebViewRepresentable(webView: model.webView(for: tab),
+                                         bottomInset: bottomInset)
+                        .id(tab.id)
+                        .ignoresSafeArea(edges: .bottom)
+                }
+            }
 
-            // Aviso de erro de navegação (topo), com tentar de novo.
-            if let message = model.navigationError {
+            // Aviso de erro de navegação da guia ativa (topo), com
+            // tentar de novo. Erro é por guia: não vaza para outra.
+            if let message = model.activeTab?.navigationError {
                 VStack {
                     HStack(alignment: .top, spacing: 10) {
                         Image(systemName: "exclamationmark.triangle.fill")
@@ -700,7 +992,7 @@ struct BrowserView: View {
                                 .font(.subheadline).bold()
                         }
                         Spacer()
-                        Button { model.navigationError = nil } label: {
+                        Button { model.dismissNavigationError() } label: {
                             Image(systemName: "xmark.circle.fill")
                         }
                     }
@@ -717,96 +1009,48 @@ struct BrowserView: View {
 
             // Barra inferior flutuante de vidro (layout original inspirado
             // no padrão de navegadores móveis; sem marca/código de terceiros).
-            VStack(spacing: 6) {
-                HStack(spacing: 8) {
-                    if model.address.hasPrefix("https://") {
-                        Image(systemName: "lock.fill").font(.caption2)
-                    } else if model.address.hasPrefix("http://") {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.caption2).foregroundColor(.yellow)
+            Group {
+                if compact {
+                    // Paisagem: uma linha só — voltar/avançar, endereço,
+                    // nova guia, guias e menu.
+                    HStack(spacing: 14) {
+                        backButton
+                        forwardButton
+                        addressCapsule
+                        newTabButton
+                        tabsButton
+                        menuButton
                     }
-                    TextField("Pesquisar ou digitar endereço", text: $model.address)
-                        .textFieldStyle(.plain)
-                        .font(.subheadline)
-                        .multilineTextAlignment(.center)
-                        .autocapitalization(.none)
-                        .disableAutocorrection(true)
-                        .keyboardType(.webSearch)
-                        .submitLabel(.go)
-                        .onSubmit { model.navigate(model.address) }
-                    Button { model.webView(for: model.tabs[model.active]).reload() } label: {
-                        Image(systemName: "arrow.clockwise").font(.subheadline)
+                    .font(.title3)
+                } else {
+                    VStack(spacing: 6) {
+                        addressCapsule
+                        // Com o teclado aberto a linha de ícones some:
+                        // espaço acima do teclado é para digitar.
+                        if !addressFocused {
+                            iconRow
+                        }
                     }
                 }
-                .padding(.horizontal, 14).padding(.vertical, 10)
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(Capsule().stroke(Color.white.opacity(0.35), lineWidth: 0.5))
-                .shadow(color: .black.opacity(0.25), radius: 12, y: 4)
-                // Deslizar na barra troca de guia.
-                .gesture(DragGesture(minimumDistance: 40).onEnded { value in
-                    if value.translation.width < -40, model.active + 1 < model.tabs.count {
-                        model.active += 1
-                        model.address = model.tabs[model.active].url?.absoluteString ?? ""
-                    } else if value.translation.width > 40, model.active > 0 {
-                        model.active -= 1
-                        model.address = model.tabs[model.active].url?.absoluteString ?? ""
-                    }
-                })
-
-                HStack {
-                    Button { model.webView(for: model.tabs[model.active]).goBack() } label: {
-                        Image(systemName: "chevron.left")
-                    }
-                    Spacer()
-                    Button { model.webView(for: model.tabs[model.active]).goForward() } label: {
-                        Image(systemName: "chevron.right")
-                    }
-                    Spacer()
-                    Button { model.newTab() } label: { Image(systemName: "plus") }
-                    Spacer()
-                    Button { sheet = .tabs } label: {
-                        ZStack {
-                            Image(systemName: "square.on.square")
-                            Text("\(model.tabs.count)").font(.caption2).offset(y: 1)
-                        }
-                    }
-                    Spacer()
-                    Menu {
-                        Button("Nova guia") { model.newTab() }
-                        Button("Adicionar aos favoritos") { model.addFavorite() }
-                        Button("Favoritos") { sheet = .favorites }
-                        Button("Histórico") { sheet = .history }
-                        Button("Downloads") { sheet = .downloads }
-                        Button(model.incognito ? "Sair do modo anônimo" : "Modo anônimo") {
-                            model.incognito.toggle()
-                            model.newTab()
-                        }
-                        Button(model.adblock ? "Bloqueador: ligado" : "Bloqueador: desligado") {
-                            model.adblock.toggle()
-                        }
-                        Button("Limpar dados de navegação", role: .destructive) {
-                            model.clearBrowsingData()
-                        }
-                        if let url = model.tabs[model.active].url {
-                            ShareLink("Compartilhar página", item: url)
-                        }
-                        if model.safeMode {
-                            Text("Modo seguro: bloqueador pausado nesta abertura")
-                        }
-                        Text("Muse Browser 1.20.13")
-                    } label: {
-                        Image(systemName: "ellipsis")
-                    }
-                }
-                .font(.title3)
-                .padding(.horizontal, 22).padding(.vertical, 8)
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(Capsule().stroke(Color.white.opacity(0.25), lineWidth: 0.5))
-                .shadow(color: .black.opacity(0.25), radius: 12, y: 4)
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
             .foregroundColor(.primary)
+            .animation(.easeInOut(duration: 0.2), value: addressFocused)
+        }
+        .onAppear { model.bindNavigationState() }
+        .onChange(of: model.active) { _ in model.bindNavigationState() }
+        .onChange(of: scenePhase) { phase in
+            // Foi para segundo plano normalmente: abertura estável,
+            // sem falso positivo do modo seguro na próxima abertura.
+            if phase == .background { model.markLaunchStable() }
+        }
+        .onChange(of: model.currentURLString) { newValue in
+            // URL real da página (inclusive navegação interna do site)
+            // acompanha na barra — sem brigar com quem está digitando.
+            if !addressFocused, let newValue, model.activeTab?.url != nil {
+                model.address = newValue
+            }
         }
         .alert(model.pendingExternal?.scheme == "tel" ? "Ligar para este número?"
                : model.pendingExternal?.scheme == "mailto" ? "Enviar e-mail?"
@@ -828,65 +1072,306 @@ struct BrowserView: View {
                 Group {
                     switch kind {
                     case .tabs:
-                        ScrollView {
-                            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())],
-                                      spacing: 14) {
-                                ForEach(Array(model.tabs.enumerated()), id: \.element.id) { index, tab in
-                                    Button {
-                                        model.active = index
-                                        model.address = tab.url?.absoluteString ?? ""
-                                        sheet = nil
-                                    } label: {
-                                        VStack(alignment: .leading, spacing: 8) {
-                                            HStack {
-                                                Image(systemName: tab.isIncognito ? "eye.slash" : "globe")
-                                                Spacer()
-                                                if index == model.active {
-                                                    Image(systemName: "checkmark.circle.fill")
-                                                }
-                                            }
-                                            Text(tab.title).lineLimit(2)
-                                                .font(.subheadline).bold()
-                                            Text(tab.url?.host ?? "Página inicial")
-                                                .font(.caption).foregroundColor(.secondary)
-                                                .lineLimit(1)
-                                        }
-                                        .frame(maxWidth: .infinity, minHeight: 110, alignment: .topLeading)
-                                        .padding(12)
-                                        .background(.ultraThinMaterial,
-                                                    in: RoundedRectangle(cornerRadius: 18))
-                                        .overlay(RoundedRectangle(cornerRadius: 18)
-                                            .stroke(index == model.active ? Color.accentColor
-                                                    : Color.white.opacity(0.25), lineWidth: 1.5))
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                            .padding()
-                            HStack {
-                                Button("＋ Nova guia") { model.newTab(); sheet = nil }
-                                Spacer()
-                                Button("Fechar guia atual", role: .destructive) {
-                                    model.closeTab(); sheet = nil
-                                }
-                            }
-                            .padding(.horizontal)
-                        }
+                        tabsSheet
                     case .favorites:
-                        pageList(model.favorites)
+                        PageListView(pages: model.favorites,
+                                     emptyTitle: "Nenhum favorito ainda",
+                                     emptyIcon: "star",
+                                     onOpen: { page in
+                                         if let url = URL(string: page.url) {
+                                             model.newTab(url: url)
+                                         }
+                                         sheet = nil
+                                     },
+                                     onDelete: { model.deleteFavorite(id: $0) })
                     case .history:
-                        pageList(model.history)
+                        PageListView(pages: model.history,
+                                     emptyTitle: "Histórico vazio",
+                                     emptyIcon: "clock",
+                                     onOpen: { page in
+                                         if let url = URL(string: page.url) {
+                                             model.newTab(url: url)
+                                         }
+                                         sheet = nil
+                                     },
+                                     onDelete: { model.deleteHistory(id: $0) })
                     case .downloads:
-                        List(model.downloads) { item in
-                            VStack(alignment: .leading) {
-                                Text(item.name)
-                                Text(item.failed ? "Falhou" : item.done ? "Concluído" : "Baixando…")
-                                    .font(.caption).foregroundColor(.secondary)
+                        downloadsSheet
+                    }
+                }
+                .navigationTitle(title(for: kind))
+                .toolbar {
+                    if kind == .tabs {
+                        ToolbarItem(placement: .primaryAction) {
+                            Button {
+                                model.newTab()
+                                sheet = nil
+                            } label: {
+                                Label("Nova guia", systemImage: "plus")
                             }
                         }
                     }
                 }
-                .navigationTitle(title(for: kind))
+            }
+        }
+    }
+
+    // MARK: Peças da barra
+
+    private var addressCapsule: some View {
+        HStack(spacing: 8) {
+            // Escudo: bloqueador ligado, desligado ou pausado no modo seguro.
+            Image(systemName: model.adblock && !model.safeMode
+                  ? "shield.fill" : "shield.slash")
+                .font(.caption2)
+                .foregroundColor(model.adblock && !model.safeMode ? .green : .secondary)
+            if model.activeTab?.isIncognito == true {
+                Image(systemName: "eye.slash.fill")
+                    .font(.caption2).foregroundColor(.purple)
+            }
+            if model.address.hasPrefix("https://") {
+                Image(systemName: "lock.fill").font(.caption2)
+            } else if model.address.hasPrefix("http://") {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.caption2).foregroundColor(.yellow)
+            }
+            TextField("Pesquisar ou digitar endereço", text: $model.address)
+                .textFieldStyle(.plain)
+                .font(.subheadline)
+                .multilineTextAlignment(.center)
+                .autocapitalization(.none)
+                .disableAutocorrection(true)
+                .keyboardType(.webSearch)
+                .submitLabel(.go)
+                .focused($addressFocused)
+                .onSubmit {
+                    addressFocused = false
+                    model.navigate(model.address)
+                }
+            if addressFocused {
+                if !model.address.isEmpty {
+                    Button { model.address = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.subheadline).foregroundColor(.secondary)
+                    }
+                }
+                Button("Cancelar") {
+                    model.address = model.activeTab?.url?.absoluteString ?? ""
+                    addressFocused = false
+                }
+                .font(.subheadline)
+            } else if model.isLoading {
+                Button {
+                    if let tab = model.activeTab {
+                        model.webViews[tab.id]?.stopLoading()
+                    }
+                } label: {
+                    Image(systemName: "xmark").font(.subheadline)
+                }
+            } else {
+                Button {
+                    if let tab = model.activeTab {
+                        model.webView(for: tab).reload()
+                    }
+                } label: {
+                    Image(systemName: "arrow.clockwise").font(.subheadline)
+                }
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().stroke(
+            model.activeTab?.isIncognito == true
+                ? Color.purple.opacity(0.7) : Color.white.opacity(0.35),
+            lineWidth: model.activeTab?.isIncognito == true ? 1.5 : 0.5))
+        // Linha fina de progresso na base da cápsula.
+        .overlay(alignment: .bottomLeading) {
+            if model.isLoading, model.progress > 0, model.progress < 1 {
+                GeometryReader { geo in
+                    Capsule().fill(Color.accentColor)
+                        .frame(width: geo.size.width * CGFloat(model.progress),
+                               height: 2)
+                }
+                .frame(height: 2)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 2)
+            }
+        }
+        .shadow(color: .black.opacity(0.25), radius: 12, y: 4)
+        // Deslizar na barra troca de guia.
+        .gesture(DragGesture(minimumDistance: 40).onEnded { value in
+            if value.translation.width < -40, model.active + 1 < model.tabs.count {
+                model.selectTab(model.active + 1)
+            } else if value.translation.width > 40, model.active > 0 {
+                model.selectTab(model.active - 1)
+            }
+        })
+    }
+
+    private var backButton: some View {
+        Button {
+            if let tab = model.activeTab { model.webViews[tab.id]?.goBack() }
+        } label: {
+            Image(systemName: "chevron.left")
+        }
+        .disabled(!model.canGoBack)
+        .opacity(model.canGoBack ? 1 : 0.35)
+    }
+
+    private var forwardButton: some View {
+        Button {
+            if let tab = model.activeTab { model.webViews[tab.id]?.goForward() }
+        } label: {
+            Image(systemName: "chevron.right")
+        }
+        .disabled(!model.canGoForward)
+        .opacity(model.canGoForward ? 1 : 0.35)
+    }
+
+    private var newTabButton: some View {
+        Button { model.newTab() } label: { Image(systemName: "plus") }
+    }
+
+    private var tabsButton: some View {
+        Button { sheet = .tabs } label: {
+            ZStack {
+                Image(systemName: "square.on.square")
+                Text("\(model.tabs.count)").font(.caption2).offset(y: 1)
+            }
+        }
+    }
+
+    private var menuButton: some View {
+        Menu {
+            Button("Nova guia") { model.newTab() }
+            Button("Adicionar aos favoritos") { model.addFavorite() }
+            Button("Favoritos") { sheet = .favorites }
+            Button("Histórico") { sheet = .history }
+            Button("Downloads") { sheet = .downloads }
+            Button(model.incognito ? "Sair do modo anônimo" : "Modo anônimo") {
+                model.incognito.toggle()
+                model.newTab()
+            }
+            Button(model.adblock ? "Bloqueador: ligado" : "Bloqueador: desligado") {
+                model.adblock.toggle()
+            }
+            Button("Limpar dados de navegação", role: .destructive) {
+                model.clearBrowsingData()
+            }
+            if let url = model.activeTab?.url {
+                ShareLink("Compartilhar página", item: url)
+            }
+            if model.safeMode {
+                Text("Modo seguro: bloqueador pausado nesta abertura")
+            }
+            Text("Muse Browser 1.20.14")
+        } label: {
+            Image(systemName: "ellipsis")
+        }
+    }
+
+    private var iconRow: some View {
+        HStack {
+            backButton
+            Spacer()
+            forwardButton
+            Spacer()
+            newTabButton
+            Spacer()
+            tabsButton
+            Spacer()
+            menuButton
+        }
+        .font(.title3)
+        .padding(.horizontal, 22).padding(.vertical, 8)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().stroke(Color.white.opacity(0.25), lineWidth: 0.5))
+        .shadow(color: .black.opacity(0.25), radius: 12, y: 4)
+    }
+
+    // MARK: Folhas
+
+    private var tabsSheet: some View {
+        ScrollView {
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())],
+                      spacing: 14) {
+                ForEach(Array(model.tabs.enumerated()), id: \.element.id) { index, tab in
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Image(systemName: tab.isIncognito ? "eye.slash" : "globe")
+                            Spacer()
+                            if index == model.active {
+                                Image(systemName: "checkmark.circle.fill")
+                            }
+                            // Fechar ESTA guia, sem sair da grade.
+                            Button {
+                                model.closeTab(at: index)
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundColor(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        Text(tab.title).lineLimit(2)
+                            .font(.subheadline).bold()
+                        Text(tab.url?.host ?? "Página inicial")
+                            .font(.caption).foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 110, alignment: .topLeading)
+                    .padding(12)
+                    .background(.ultraThinMaterial,
+                                in: RoundedRectangle(cornerRadius: 18))
+                    .overlay(RoundedRectangle(cornerRadius: 18)
+                        .stroke(index == model.active ? Color.accentColor
+                                : Color.white.opacity(0.25), lineWidth: 1.5))
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        model.selectTab(index)
+                        sheet = nil
+                    }
+                }
+            }
+            .padding()
+        }
+    }
+
+    private var downloadsSheet: some View {
+        Group {
+            if model.downloads.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "arrow.down.circle")
+                        .font(.largeTitle).foregroundColor(.secondary)
+                    Text("Nenhum download ainda").foregroundColor(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List {
+                    ForEach(model.downloads) { item in
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(item.name)
+                                Text(item.failed ? "Falhou"
+                                     : item.done ? "Concluído" : "Baixando…")
+                                    .font(.caption).foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            // Abrir/compartilhar o arquivo concluído.
+                            if let file = model.downloadFileURL(item) {
+                                ShareLink(item: file) {
+                                    Image(systemName: "square.and.arrow.up")
+                                }
+                            }
+                        }
+                        .swipeActions(edge: .trailing) {
+                            Button(role: .destructive) {
+                                model.deleteDownload(id: item.id)
+                            } label: {
+                                Label("Excluir", systemImage: "trash")
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -899,12 +1384,55 @@ struct BrowserView: View {
         case .downloads: return "Downloads"
         }
     }
+}
 
-    private func pageList(_ pages: [SavedPage]) -> some View {
-        List(pages) { page in
-            Button(page.title) {
-                if let url = URL(string: page.url) { model.newTab(url: url) }
-                sheet = nil
+/// Favoritos/Histórico: domínio como subtítulo, busca, estado vazio e
+/// deslizar para excluir.
+struct PageListView: View {
+    let pages: [SavedPage]
+    let emptyTitle: String
+    let emptyIcon: String
+    let onOpen: (SavedPage) -> Void
+    let onDelete: (UUID) -> Void
+    @State private var search = ""
+
+    private var filtered: [SavedPage] {
+        guard !search.isEmpty else { return pages }
+        return pages.filter {
+            $0.title.localizedCaseInsensitiveContains(search)
+                || $0.url.localizedCaseInsensitiveContains(search)
+        }
+    }
+
+    var body: some View {
+        Group {
+            if pages.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: emptyIcon)
+                        .font(.largeTitle).foregroundColor(.secondary)
+                    Text(emptyTitle).foregroundColor(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List {
+                    ForEach(filtered) { page in
+                        Button {
+                            onOpen(page)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(page.title).lineLimit(1)
+                                Text(URL(string: page.url)?.host ?? page.url)
+                                    .font(.caption).foregroundColor(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .onDelete { offsets in
+                        offsets.map { filtered[$0].id }.forEach(onDelete)
+                    }
+                }
+                .searchable(text: $search, prompt: "Buscar")
             }
         }
     }

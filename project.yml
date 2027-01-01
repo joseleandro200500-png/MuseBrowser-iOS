@@ -37,5 +37,5 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: br.com.muse.browser
-        MARKETING_VERSION: "1.20.13"
-        CURRENT_PROJECT_VERSION: "1213"
+        MARKETING_VERSION: "1.20.14"
+        CURRENT_PROJECT_VERSION: "1214"

@@ -1,4 +1,4 @@
-# Muse Browser para iOS — 1.20.13
+# Muse Browser para iOS — 1.20.14
 
 Projeto Swift/SwiftUI + WKWebView, bundle `br.com.muse.browser`.
 
@@ -77,6 +77,42 @@ App Store sem expiração.
    renovar pelo iLoader; limite da Apple de 3 apps sideloaded por vez
    (o próprio iLoader/AltStore conta). Conta Apple Developer paga
    (US$ 99/ano) vale 1 ano.
+
+## Novidades 1.20.14
+- Análise de código/layout da 1.20.13 aplicada por inteiro:
+  - Erro de navegação e "tentar de novo" agora são por guia; fechar
+    ou trocar de guia não herda URL/erro da guia anterior, e guia
+    ativa é acessada com guarda de índice (sem crash por índice).
+  - Link POST (login, checkout, formulário) não é mais cancelado e
+    recarregado: o truque anti-universal-link vale só para GET/HEAD.
+  - Bloqueador: desligar durante a compilação das listas não é mais
+    desfeito quando ela termina; callbacks na thread principal;
+    versão das regras centralizada (listas iguais às da 1.20.13,
+    sem recompilar na atualização). Ligar/desligar recarrega só a
+    guia ativa com página real, não todas as guias.
+  - Tela inicial nativa em SwiftUI (vidro real, abertura instantânea):
+    acabou o HTML com `https://inicio.muse/` sujando barra e
+    histórico e quebrando o Voltar.
+  - Modo seguro sem falso positivo: ir para segundo plano
+    normalmente marca a abertura como estável.
+  - Endereço com acento (ex.: `ação.com.br`) não falha mais em
+    silêncio; salvar favoritos/histórico/downloads fora da thread
+    principal; limpar dados também zera erros/tentativas pendentes.
+  - Layout: rodapé do site rola para cima da barra flutuante
+    (inset inferior); com teclado aberto a linha de ícones some e
+    aparecem limpar/Cancelar; guia anônima destacada em roxo com
+    olho cortado; escudo indica bloqueador ligado/pausado; linha de
+    progresso, botão parar durante o carregamento e voltar/avançar
+    desabilitados sem histórico; paisagem em uma linha só.
+  - Folhas: fechar cada guia no próprio cartão e "Nova guia" na
+    barra superior; favoritos/histórico com domínio, busca, estado
+    vazio e deslizar para excluir; download concluído pode ser
+    aberto/compartilhado e excluído deslizando (apaga o arquivo).
+- Fora declarado: leitura inicial de favoritos/histórico/downloads
+  continua síncrona na abertura (arquivos pequenos; assíncrono
+  mostraria listas vazias por um instante). Atualização automática
+  continua impossível fora da App Store: reinstalar por cima pelo
+  iLoader (Apple ID digitado só no iLoader).
 
 ## Novidades 1.20.13
 - Barra inteligente corrige endereço de rede local: digitar
