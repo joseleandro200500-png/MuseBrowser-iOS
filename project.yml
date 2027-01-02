@@ -30,12 +30,12 @@ targets:
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
         NSLocalNetworkUsageDescription: "Abrir aparelhos da sua rede local, como o roteador, quando você digita o endereço deles na barra."
-        NSCameraUsageDescription: "Um site pediu acesso à câmera."
-        NSMicrophoneUsageDescription: "Um site pediu acesso ao microfone."
+        NSCameraUsageDescription: "Um site que você abriu pediu acesso à câmera (ex.: videochamada). O acesso só acontece com a sua permissão."
+        NSMicrophoneUsageDescription: "Um site que você abriu pediu acesso ao microfone (ex.: pesquisa por voz do Google). O acesso só acontece com a sua permissão."
         NSLocationWhenInUseUsageDescription: "Um site pediu sua localização."
         NSPhotoLibraryUsageDescription: "Escolher uma foto para enviar a um site."
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: br.com.muse.browser
-        MARKETING_VERSION: "1.20.15"
-        CURRENT_PROJECT_VERSION: "1215"
+        MARKETING_VERSION: "1.20.16"
+        CURRENT_PROJECT_VERSION: "1216"

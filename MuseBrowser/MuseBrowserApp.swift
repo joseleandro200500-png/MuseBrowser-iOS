@@ -1,8 +1,9 @@
+import AVFoundation
 import SwiftUI
 import UIKit
 import WebKit
 
-// Muse Browser iOS 1.20.15 — SwiftUI + WKWebView (WebKit, regra da Apple:
+// Muse Browser iOS 1.20.16 — SwiftUI + WKWebView (WebKit, regra da Apple:
 // nenhum outro motor é permitido no iPhone; sem extensões do Chrome).
 //
 // 1.20.14 aplica a análise de código/layout da 1.20.13: erro de navegação
@@ -21,6 +22,12 @@ import WebKit
 // recebendo HTML da Apple no login do Apple ID e tentando ler como
 // plist ("data couldn't be read..."). Correção é atualizar o
 // AltServer no PC (ou instalar pelo iLoader, que já funcionou).
+//
+// 1.20.16: barra inferior não cobre mais o rodapé da página (inset
+// inferior maior + safe-area própria do WebView, para rodapé fixo do
+// site subir acima das cápsulas) e microfone/câmera de site com
+// permissão explícita (pedido do sistema via AVCaptureDevice e
+// concessão ao WebKit), em vez de só `.prompt`.
 
 @main
 struct MuseBrowserApp: App {
@@ -206,9 +213,28 @@ enum AddressBar {
     }
 }
 
+/// WKWebView com área segura inferior própria: o valor vira o
+/// `env(safe-area-inset-bottom)` da página, então rodapé FIXO do site
+/// (botão/chat grudado embaixo, que o `contentInset` não move) sobe
+/// para cima das cápsulas de vidro em vez de ficar escondido atrás.
+final class MuseWebView: WKWebView {
+    var extraBottomSafeArea: CGFloat = 0 {
+        didSet {
+            if oldValue != extraBottomSafeArea { setNeedsLayout() }
+        }
+    }
+    override var safeAreaInsets: UIEdgeInsets {
+        var insets = super.safeAreaInsets
+        insets.bottom = max(insets.bottom, extraBottomSafeArea)
+        return insets
+    }
+}
+
 final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     /// Esquema externo real (tel:, mailto:...) aguardando confirmação do usuário.
     @Published var pendingExternal: URL?
+    /// Aviso visível quando site pede câmera/microfone negados no iOS.
+    @Published var mediaPermissionMessage: String?
     @Published var tabs: [Tab] = [Tab(url: nil)]
     @Published var active = 0
     @Published var address = ""
@@ -333,7 +359,7 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         config.allowsInlineMediaPlayback = true
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
         if tab.isIncognito { config.websiteDataStore = .nonPersistent() }
-        let web = WKWebView(frame: .zero, configuration: config)
+        let web = MuseWebView(frame: .zero, configuration: config)
         web.allowsBackForwardNavigationGestures = true
         web.navigationDelegate = self
         web.uiDelegate = self
@@ -642,15 +668,80 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         return nil
     }
 
-    // Câmera/microfone pedidos por um site: o sistema pergunta ao usuário
-    // (as descrições de uso estão no Info.plist; sem elas o iOS derruba
-    // o app na hora do pedido).
+    // Câmera/microfone pedidos por um site (ex.: microfone da pesquisa
+    // do Google): permissão EXPLÍCITA. Antes era só `.prompt`, que
+    // delegava ao sistema e o pedido morria em silêncio — o botão de
+    // microfone não fazia nada. Agora: confere a permissão do app no
+    // iOS (descrições de uso no Info.plist; sem elas o iOS derruba o
+    // app), pede ao sistema se ainda não foi perguntado e concede ou
+    // nega ao WebKit com a resposta real. Negado antes no iOS = aviso
+    // visível dizendo onde reativar, nunca silêncio.
     func webView(_ webView: WKWebView,
                  requestMediaCapturePermissionFor origin: WKSecurityOrigin,
                  initiatedByFrame frame: WKFrameInfo,
                  type: WKMediaCaptureType,
                  decisionHandler: @escaping (WKPermissionDecision) -> Void) {
-        decisionHandler(.prompt)
+        // Captura só em contexto seguro (HTTPS ou aparelho local).
+        let host = origin.host.lowercased()
+        guard origin.protocol == "https" || host == "localhost"
+                || AddressBar.isLocalHost(host) else {
+            decisionHandler(.deny)
+            return
+        }
+        var needed: [AVMediaType] = []
+        if type == .microphone || type == .cameraAndMicrophone {
+            needed.append(.audio)
+        }
+        if type == .camera || type == .cameraAndMicrophone {
+            needed.append(.video)
+        }
+        requestCaptureAccess(needed) { granted in
+            DispatchQueue.main.async {
+                if granted {
+                    if needed.contains(.audio) { Self.activateAudioSession() }
+                    decisionHandler(.grant)
+                } else {
+                    self.mediaPermissionMessage =
+                        "O site pediu \(type == .camera ? "a câmera" : "o microfone"), "
+                        + "mas o acesso está negado para o Muse Browser. "
+                        + "Reative em Ajustes → Muse Browser → "
+                        + "\(type == .camera ? "Câmera" : "Microfone") e toque de novo."
+                    decisionHandler(.deny)
+                }
+            }
+        }
+    }
+
+    /// Pede cada permissão ainda não decidida, uma por vez; já negada
+    /// ou restrita nem pergunta (o iOS não mostra o pedido de novo).
+    private func requestCaptureAccess(_ types: [AVMediaType],
+                                      completion: @escaping (Bool) -> Void) {
+        guard let first = types.first else { completion(true); return }
+        let rest = Array(types.dropFirst())
+        switch AVCaptureDevice.authorizationStatus(for: first) {
+        case .authorized:
+            requestCaptureAccess(rest, completion: completion)
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: first) { granted in
+                if granted {
+                    self.requestCaptureAccess(rest, completion: completion)
+                } else {
+                    completion(false)
+                }
+            }
+        default:
+            completion(false)
+        }
+    }
+
+    /// Sessão de áudio pronta para gravar sem tirar o som do
+    /// alto-falante (microfone de site em modo só-reprodução capta
+    /// silêncio em alguns aparelhos).
+    private static func activateAudioSession() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playAndRecord, mode: .default,
+                                 options: [.defaultToSpeaker, .allowBluetooth])
+        try? session.setActive(true)
     }
 
     func webView(_ webView: WKWebView,
@@ -889,7 +980,7 @@ struct HomeView: View {
                 VStack(spacing: 8) {
                     Text("Muse Browser")
                         .font(.largeTitle).bold()
-                    Text("1.20.15 · rápido e sem anúncios")
+                    Text("1.20.16 · rápido e sem anúncios")
                         .font(.subheadline).opacity(0.75)
                     if incognito {
                         Label("Guia anônima", systemImage: "eye.slash.fill")
@@ -928,7 +1019,7 @@ struct HomeView: View {
                 .padding(.horizontal, 20)
                 .padding(.top, 48)
                 // Espaço para a barra flutuante não cobrir os atalhos.
-                .padding(.bottom, 140)
+                .padding(.bottom, 172)
             }
         }
     }
@@ -947,6 +1038,11 @@ struct WebViewRepresentable: UIViewRepresentable {
         applyInset(uiView)
     }
     private func applyInset(_ web: WKWebView) {
+        // Inset nosso, sem o sistema somar a área segura por cima
+        // (dobraria o espaço) nem o WebKit zerar o valor.
+        web.scrollView.contentInsetAdjustmentBehavior = .never
+        // Rodapé fixo do site sobe via env(safe-area-inset-bottom).
+        (web as? MuseWebView)?.extraBottomSafeArea = bottomInset
         if web.scrollView.contentInset.bottom != bottomInset {
             web.scrollView.contentInset.bottom = bottomInset
         }
@@ -970,7 +1066,12 @@ struct BrowserView: View {
 
     /// iPhone deitado: barra em uma linha só, sem comer a tela.
     private var compact: Bool { verticalSizeClass == .compact }
-    private var bottomInset: CGFloat { compact ? 64 : 124 }
+    // Altura real das cápsulas + respiro: retrato = endereço (~44) +
+    // espaçamento (6) + ícones (~40) + margem (8) + área segura do
+    // aparelho (~34 no XR) + folga; paisagem = uma linha (~44) +
+    // margem + área segura menor. Os 124/64 antigos ficavam curtos e
+    // a barra cobria o rodapé da página (vídeo no XR).
+    private var bottomInset: CGFloat { compact ? 88 : 160 }
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -1060,20 +1161,36 @@ struct BrowserView: View {
                 model.address = newValue
             }
         }
-        .alert(model.pendingExternal?.scheme == "tel" ? "Ligar para este número?"
+        // Um alerta só para os dois casos (link externo e
+        // câmera/microfone negados): dois `.alert` na mesma view
+        // brigam no SwiftUI e um deles para de aparecer.
+        .alert(model.mediaPermissionMessage != nil ? "Câmera/microfone"
+               : model.pendingExternal?.scheme == "tel" ? "Ligar para este número?"
                : model.pendingExternal?.scheme == "mailto" ? "Enviar e-mail?"
                : "Abrir fora do Muse Browser?",
-               isPresented: Binding(get: { model.pendingExternal != nil },
-                                    set: { if !$0 { model.pendingExternal = nil } })) {
-            Button("Cancelar", role: .cancel) { model.pendingExternal = nil }
-            Button("Abrir") {
-                if let url = model.pendingExternal {
-                    UIApplication.shared.open(url)
+               isPresented: Binding(
+                   get: { model.pendingExternal != nil
+                       || model.mediaPermissionMessage != nil },
+                   set: { if !$0 {
+                       model.pendingExternal = nil
+                       model.mediaPermissionMessage = nil
+                   } })) {
+            if model.mediaPermissionMessage != nil {
+                Button("Entendi", role: .cancel) {
+                    model.mediaPermissionMessage = nil
                 }
-                model.pendingExternal = nil
+            } else {
+                Button("Cancelar", role: .cancel) { model.pendingExternal = nil }
+                Button("Abrir") {
+                    if let url = model.pendingExternal {
+                        UIApplication.shared.open(url)
+                    }
+                    model.pendingExternal = nil
+                }
             }
         } message: {
-            Text(model.pendingExternal?.absoluteString ?? "")
+            Text(model.mediaPermissionMessage
+                 ?? model.pendingExternal?.absoluteString ?? "")
         }
         .sheet(item: $sheet) { kind in
             NavigationView {
@@ -1272,7 +1389,7 @@ struct BrowserView: View {
             if model.safeMode {
                 Text("Modo seguro: bloqueador pausado nesta abertura")
             }
-            Text("Muse Browser 1.20.15")
+            Text("Muse Browser 1.20.16")
         } label: {
             Image(systemName: "ellipsis")
         }

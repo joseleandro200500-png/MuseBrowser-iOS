@@ -1,4 +1,4 @@
-# Muse Browser para iOS — 1.20.15
+# Muse Browser para iOS — 1.20.16
 
 Projeto Swift/SwiftUI + WKWebView, bundle `br.com.muse.browser`.
 
@@ -77,6 +77,31 @@ App Store sem expiração.
    renovar pelo iLoader; limite da Apple de 3 apps sideloaded por vez
    (o próprio iLoader/AltStore conta). Conta Apple Developer paga
    (US$ 99/ano) vale 1 ano.
+
+## Novidades 1.20.16
+- Barra inferior não cobre mais o rodapé da página: inset inferior
+  maior (160 pt retrato / 88 paisagem, era 124/64) e área segura
+  própria do WebView — o valor vira o `env(safe-area-inset-bottom)`
+  da página, então rodapé fixo do site (botão/chat grudado embaixo)
+  sobe para cima das cápsulas de vidro. Conteúdo rolável também
+  ganha o respiro para passar acima da barra.
+- Microfone/câmera de site com permissão explícita: o pedido do
+  site (ex.: microfone da pesquisa do Google) agora confere a
+  permissão do app no iOS, pede ao sistema se ainda não foi
+  perguntado (`AVCaptureDevice.requestAccess`) e concede ao WebKit
+  (`WKUIDelegate.requestMediaCapturePermission` com `.grant`) em vez
+  de só `.prompt`, que morria em silêncio. Captura só em HTTPS ou
+  aparelho local; sessão de áudio em modo gravar+alto-falante ao
+  conceder o microfone. Se o acesso estiver negado nos Ajustes,
+  aparece aviso visível dizendo onde reativar
+  (Ajustes → Muse Browser → Microfone/Câmera).
+- Descrições de câmera/microfone no Info.plist mais claras, citando
+  o uso (pesquisa por voz/videochamada) e que só com permissão.
+- Limite honesto: se um botão de voz específico continuar mudo
+  mesmo com a permissão concedida, pode ser a API de reconhecimento
+  de fala da página (`SpeechRecognition`), que o WKWebView não
+  expõe como o Safari — aí é limite do motor permitido no iOS, e o
+  caminho é mandar vídeo do toque para confirmar.
 
 ## Novidades 1.20.15
 - Sem mudança de comportamento: rebuild limpo (versão 1.20.15/1215).
