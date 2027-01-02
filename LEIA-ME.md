@@ -1,4 +1,4 @@
-# Muse Browser para iOS — 1.20.16
+# Muse Browser para iOS — 1.20.17
 
 Projeto Swift/SwiftUI + WKWebView, bundle `br.com.muse.browser`.
 
@@ -77,6 +77,15 @@ App Store sem expiração.
    renovar pelo iLoader; limite da Apple de 3 apps sideloaded por vez
    (o próprio iLoader/AltStore conta). Conta Apple Developer paga
    (US$ 99/ano) vale 1 ano.
+
+## Novidades 1.20.17
+- Opção para **desativar o Liquid Glass** no menu ⋮
+  ("Liquid Glass: ligado/desligado"), a pedido do Leandro.
+  Desligado, a barra de endereço, a linha de ícones, os atalhos da
+  tela inicial, o aviso de erro e os cartões de guia usam fundo
+  **sólido opaco** (legível sobre qualquer página) em vez do
+  material translúcido. A escolha fica salva no aparelho e vale
+  nas próximas aberturas; ligar de volta é no mesmo menu.
 
 ## Novidades 1.20.16
 - Barra inferior não cobre mais o rodapé da página: inset inferior

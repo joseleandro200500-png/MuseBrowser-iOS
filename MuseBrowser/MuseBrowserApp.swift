@@ -3,7 +3,7 @@ import SwiftUI
 import UIKit
 import WebKit
 
-// Muse Browser iOS 1.20.16 — SwiftUI + WKWebView (WebKit, regra da Apple:
+// Muse Browser iOS 1.20.17 — SwiftUI + WKWebView (WebKit, regra da Apple:
 // nenhum outro motor é permitido no iPhone; sem extensões do Chrome).
 //
 // 1.20.14 aplica a análise de código/layout da 1.20.13: erro de navegação
@@ -28,11 +28,31 @@ import WebKit
 // site subir acima das cápsulas) e microfone/câmera de site com
 // permissão explícita (pedido do sistema via AVCaptureDevice e
 // concessão ao WebKit), em vez de só `.prompt`.
+//
+// 1.20.17: opção no menu ⋮ para desligar o Liquid Glass (pedido do
+// Leandro). Desligado, cápsulas, atalhos da tela inicial, aviso de
+// erro e cartões de guia usam fundo sólido opaco e legível em vez
+// do material translúcido; a escolha fica salva entre aberturas.
 
 @main
 struct MuseBrowserApp: App {
     var body: some Scene {
         WindowGroup { BrowserView() }
+    }
+}
+
+extension View {
+    /// Fundo Liquid Glass (material translúcido) ou sólido opaco,
+    /// conforme a opção do menu. Sólido é para quem prefere leitura
+    /// sem transparência sobre a página.
+    @ViewBuilder
+    func glassOrSolid<S: Shape>(enabled: Bool, solid: Color,
+                                in shape: S) -> some View {
+        if enabled {
+            background(.ultraThinMaterial, in: shape)
+        } else {
+            background(solid, in: shape)
+        }
     }
 }
 
@@ -250,6 +270,12 @@ final class BrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUI
                 webViews[tab.id]?.reload()
             }
         }
+    }
+    /// Liquid Glass ligado (padrão) ou fundo sólido. Persistido:
+    /// a escolha do menu sobrevive ao fechar e reabrir o app.
+    @Published var liquidGlass = UserDefaults.standard.object(
+        forKey: "liquidGlass") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(liquidGlass, forKey: "liquidGlass") }
     }
     @Published var favorites: [SavedPage] = BrowserModel.load("favorites")
     @Published var history: [SavedPage] = BrowserModel.load("history")
@@ -957,6 +983,7 @@ enum Adblock {
 /// translúcido real, abertura instantânea, sem flash do WebKit.
 struct HomeView: View {
     let incognito: Bool
+    let liquidGlass: Bool
     let open: (String) -> Void
 
     private let shortcuts: [(label: String, mark: String, url: String)] = [
@@ -980,7 +1007,7 @@ struct HomeView: View {
                 VStack(spacing: 8) {
                     Text("Muse Browser")
                         .font(.largeTitle).bold()
-                    Text("1.20.16 · rápido e sem anúncios")
+                    Text("1.20.17 · rápido e sem anúncios")
                         .font(.subheadline).opacity(0.75)
                     if incognito {
                         Label("Guia anônima", systemImage: "eye.slash.fill")
@@ -1004,8 +1031,9 @@ struct HomeView: View {
                                 }
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 16).padding(.horizontal, 4)
-                                .background(.ultraThinMaterial,
-                                            in: RoundedRectangle(cornerRadius: 20))
+                                .glassOrSolid(enabled: liquidGlass,
+                                              solid: Color(red: 0.16, green: 0.18, blue: 0.28),
+                                              in: RoundedRectangle(cornerRadius: 20))
                                 .overlay(RoundedRectangle(cornerRadius: 20)
                                     .stroke(Color.white.opacity(0.35), lineWidth: 0.5))
                             }
@@ -1077,7 +1105,7 @@ struct BrowserView: View {
         ZStack(alignment: .bottom) {
             if let tab = model.activeTab {
                 if tab.url == nil {
-                    HomeView(incognito: tab.isIncognito) { model.navigate($0) }
+                    HomeView(incognito: tab.isIncognito, liquidGlass: model.liquidGlass) { model.navigate($0) }
                         .id(tab.id)
                 } else {
                     WebViewRepresentable(webView: model.webView(for: tab),
@@ -1106,7 +1134,9 @@ struct BrowserView: View {
                         }
                     }
                     .padding(14)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
+                    .glassOrSolid(enabled: model.liquidGlass,
+                                  solid: Color(uiColor: .secondarySystemBackground),
+                                  in: RoundedRectangle(cornerRadius: 18))
                     .overlay(RoundedRectangle(cornerRadius: 18)
                         .stroke(Color.white.opacity(0.35), lineWidth: 0.5))
                     .shadow(color: .black.opacity(0.25), radius: 12, y: 4)
@@ -1304,7 +1334,9 @@ struct BrowserView: View {
             }
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
-        .background(.ultraThinMaterial, in: Capsule())
+        .glassOrSolid(enabled: model.liquidGlass,
+                      solid: Color(uiColor: .secondarySystemBackground),
+                      in: Capsule())
         .overlay(Capsule().stroke(
             model.activeTab?.isIncognito == true
                 ? Color.purple.opacity(0.7) : Color.white.opacity(0.35),
@@ -1380,6 +1412,9 @@ struct BrowserView: View {
             Button(model.adblock ? "Bloqueador: ligado" : "Bloqueador: desligado") {
                 model.adblock.toggle()
             }
+            Button(model.liquidGlass ? "Liquid Glass: ligado" : "Liquid Glass: desligado") {
+                model.liquidGlass.toggle()
+            }
             Button("Limpar dados de navegação", role: .destructive) {
                 model.clearBrowsingData()
             }
@@ -1389,7 +1424,7 @@ struct BrowserView: View {
             if model.safeMode {
                 Text("Modo seguro: bloqueador pausado nesta abertura")
             }
-            Text("Muse Browser 1.20.16")
+            Text("Muse Browser 1.20.17")
         } label: {
             Image(systemName: "ellipsis")
         }
@@ -1409,7 +1444,9 @@ struct BrowserView: View {
         }
         .font(.title3)
         .padding(.horizontal, 22).padding(.vertical, 8)
-        .background(.ultraThinMaterial, in: Capsule())
+        .glassOrSolid(enabled: model.liquidGlass,
+                      solid: Color(uiColor: .secondarySystemBackground),
+                      in: Capsule())
         .overlay(Capsule().stroke(Color.white.opacity(0.25), lineWidth: 0.5))
         .shadow(color: .black.opacity(0.25), radius: 12, y: 4)
     }
@@ -1445,8 +1482,9 @@ struct BrowserView: View {
                     }
                     .frame(maxWidth: .infinity, minHeight: 110, alignment: .topLeading)
                     .padding(12)
-                    .background(.ultraThinMaterial,
-                                in: RoundedRectangle(cornerRadius: 18))
+                    .glassOrSolid(enabled: model.liquidGlass,
+                                  solid: Color(uiColor: .secondarySystemBackground),
+                                  in: RoundedRectangle(cornerRadius: 18))
                     .overlay(RoundedRectangle(cornerRadius: 18)
                         .stroke(index == model.active ? Color.accentColor
                                 : Color.white.opacity(0.25), lineWidth: 1.5))
